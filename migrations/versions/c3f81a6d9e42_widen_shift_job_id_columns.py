@@ -1,7 +1,7 @@
 """widen shifts/jobs_history job_id to match free-typed job_title
 
 Revision ID: c3f81a6d9e42
-Revises: 20b002773990
+Revises: 237fad67e7cd
 Create Date: 2026-12-01 00:00:00.000000
 
 """
@@ -15,7 +15,7 @@ from alembic import op
 
 # revision identifiers, used by Alembic.
 revision: str = "c3f81a6d9e42"
-down_revision: str | None = "20b002773990"
+down_revision: str | None = "237fad67e7cd"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
