@@ -423,6 +423,13 @@ class Character(TimestampMixin, Base):
     pending_mode_switch_notified_at: Mapped[dt.datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    """Same idempotency purpose as `approval_notified_at` above, kept as its
+    own column rather than shared: a mode-switch request and a fresh
+    application are always mutually exclusive (switching modes requires
+    already being `APPROVED`), but the two "has this been posted to staff
+    yet" facts are conceptually different and gate different background
+    tasks (`_announce_pending_characters` vs. `_announce_pending_mode_
+    switches`)."""
     pending_profile_name: Mapped[str | None] = mapped_column(String(32), nullable=True)
     """Set by `panem_shared.profile_edits.stage_profile_edit` when `/profile
     edit` submits a change to any of name/age/gender/appearance/backstory/
@@ -458,33 +465,6 @@ class Character(TimestampMixin, Base):
     `CharacterCog._announce_pending_profile_edits`'s poll, or the instant
     listener on `CHARACTER_PROFILE_EDIT_PENDING_CHANNEL`, picks it up from
     here."""
-    """Same idempotency purpose as `approval_notified_at` above, kept as its
-    own column rather than shared: a mode-switch request and a fresh
-    application are always mutually exclusive (switching modes requires
-    already being `APPROVED`), but the two "has this been posted to staff
-    yet" facts are conceptually different and gate different background
-    tasks (`_announce_pending_characters` vs. `_announce_pending_mode_
-    switches`)."""
-
-    pending_profile_name: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    pending_profile_age: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    pending_profile_gender: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    pending_profile_appearance: Mapped[str | None] = mapped_column(String(400), nullable=True)
-    pending_profile_backstory: Mapped[str | None] = mapped_column(String(1500), nullable=True)
-    pending_profile_job_title: Mapped[str | None] = mapped_column(String(80), nullable=True)
-    pending_profile_avatar_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    pending_profile_edit_notified_at: Mapped[dt.datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
-    """A staged profile-edit request awaiting staff sign-off, same
-    stage-then-apply-on-approval shape as `pending_rp_mode` above --
-    migrations `65374869ff88`/`237fad67e7cd` added these columns, already
-    applied in production, but the application code that stages/applies/
-    discards them (whatever plays the role `rp_modes.stage_mode_switch` /
-    `apply_staged_mode_switch` / `discard_staged_mode_switch` play for a
-    mode switch, likely a `/character edit` command gated by approval)
-    was never committed to this repo and still needs to be recovered from
-    wherever it was written and added here."""
 
     in_transit_until_tick: Mapped[int | None] = mapped_column(Integer, nullable=True)
     transit_destination_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
