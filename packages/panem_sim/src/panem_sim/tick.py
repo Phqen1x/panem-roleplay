@@ -343,10 +343,26 @@ async def run_forever(
     world_seed: str,
     interval_seconds: int,
 ) -> None:
+    """Loop ticking forever at `interval_seconds`. A tick that still fails
+    after `run_tick`'s own retry is logged and left for the next interval
+    to retry (the clock didn't advance, since `_run_tick_once` rolled its
+    transaction back), rather than propagating and taking the whole
+    process down -- a bad tick should degrade the sim, not kill it.
+    Consecutive failures with the same error are logged once, not once
+    per interval; a new/different error, or a success, resets that."""
     await recover_pending_events(session_factory, redis_client)
+    last_tick_error: str | None = None
     while True:
         start = asyncio.get_event_loop().time()
-        events = await run_tick(session_factory, redis_client, content, world_seed)
-        logger.info("tick_done", event_count=len(events))
+        try:
+            events = await run_tick(session_factory, redis_client, content, world_seed)
+        except Exception as exc:
+            error_repr = f"{type(exc).__name__}: {exc}"
+            if error_repr != last_tick_error:
+                logger.error("tick_loop_paused", error=error_repr)
+                last_tick_error = error_repr
+        else:
+            last_tick_error = None
+            logger.info("tick_done", event_count=len(events))
         elapsed = asyncio.get_event_loop().time() - start
         await asyncio.sleep(max(0.0, interval_seconds - elapsed))
