@@ -114,9 +114,7 @@ WorldEvent = Annotated[
     NarrationLine | Bulletin | CharacterArrived | NpcChatter | CharacterDied | VitalsLow,
     Field(discriminator="kind"),
 ]
-AnyWorldEvent = (
-    NarrationLine | Bulletin | CharacterArrived | NpcChatter | CharacterDied | VitalsLow
-)
+AnyWorldEvent = NarrationLine | Bulletin | CharacterArrived | NpcChatter | CharacterDied | VitalsLow
 
 _event_adapter: TypeAdapter[AnyWorldEvent] = TypeAdapter(WorldEvent)
 

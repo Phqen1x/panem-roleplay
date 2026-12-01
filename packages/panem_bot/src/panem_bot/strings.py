@@ -217,9 +217,7 @@ STRINGS: dict[str, str] = {
         "This character already has a profile edit awaiting staff approval."
     ),
     "no_profile_changes": "That's identical to {name}'s current profile -- nothing to submit.",
-    "profile_edit_submitted": (
-        "**{name}**'s profile edit has been submitted for staff approval."
-    ),
+    "profile_edit_submitted": ("**{name}**'s profile edit has been submitted for staff approval."),
     "profile_edit_approved_dm": "Your **{name}**'s profile edit has been approved!",
     "profile_edit_declined_dm": (
         "Staff declined **{name}**'s profile edit: {note}\nUse `/profile edit` to try again."

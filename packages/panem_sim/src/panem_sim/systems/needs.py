@@ -92,7 +92,9 @@ def _vitals_crossing_events(
     return events
 
 
-def _apply_character_phase_needs(character: Character, rng: random.Random, tick: int) -> list[VitalsLow]:
+def _apply_character_phase_needs(
+    character: Character, rng: random.Random, tick: int
+) -> list[VitalsLow]:
     if character.rp_mode != RpMode.SIMULATION.value:
         return []
     before = {"health": character.health, "hunger": character.hunger, "thirst": character.thirst}

@@ -1067,9 +1067,7 @@ def build_characters_router(
             return _character_detail(character, content=content, current_tick=current_tick)
 
     @router.post("/{character_id}/request-edit", response_model=CharacterDetail)
-    async def request_profile_edit(
-        character_id: int, body: ProfileEditRequest
-    ) -> CharacterDetail:
+    async def request_profile_edit(character_id: int, body: ProfileEditRequest) -> CharacterDetail:
         """The Activity's profile-edit form -- stages the full submission
         for staff approval exactly like `/profile edit` does in Discord
         (`panem_shared.profile_edits.stage_profile_edit`), never applying
@@ -1084,9 +1082,7 @@ def build_characters_router(
                 session, discord_id=body.discord_id, character_id=character_id
             )
             if character.status != CharacterStatus.APPROVED.value:
-                raise HTTPException(
-                    status_code=400, detail=error_message("character_not_approved")
-                )
+                raise HTTPException(status_code=400, detail=error_message("character_not_approved"))
             # Skipped entirely for an unchanged faceclaim (already known-
             # good) or one our own `/avatar-upload` just saved -- see
             # `create_my_character`'s identical `self_hosted` reasoning.
@@ -1098,9 +1094,7 @@ def build_characters_router(
                 and not self_hosted
                 and not await characters_svc.verify_avatar_url_reachable(body.avatar_url)
             ):
-                raise HTTPException(
-                    status_code=400, detail=error_message("avatar_url_unreachable")
-                )
+                raise HTTPException(status_code=400, detail=error_message("avatar_url_unreachable"))
             try:
                 profile_edits_svc.check_can_stage_profile_edit(character)
                 await profile_edits_svc.stage_profile_edit(

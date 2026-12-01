@@ -112,7 +112,9 @@ class TestBuildCharacterEmbed:
     def test_long_backstory_splits_across_fields_instead_of_truncating(self):
         backstory = "Volunteered as tribute for her sister. " * 50
         character = make_character(backstory=backstory)
-        embed = _build_character_embed(character, district_name="District 12", applicant_discord_id=1)
+        embed = _build_character_embed(
+            character, district_name="District 12", applicant_discord_id=1
+        )
         chunks = [field.value for field in embed.fields if field.name.startswith("Backstory")]
         assert len(chunks) > 1
         assert all(len(chunk) <= 1024 for chunk in chunks)

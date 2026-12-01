@@ -169,7 +169,9 @@ def _build_profile_embed(character: Character, *, district_name: str) -> discord
     embed = discord.Embed(title=f"{character.name}'s Profile", color=discord.Color.blurple())
     embed.add_field(name="District", value=district_name, inline=True)
     embed.add_field(name="Age", value=str(character.age), inline=True)
-    embed.add_field(name="Gender", value=GENDER_LABELS.get(character.gender or "", "-"), inline=True)
+    embed.add_field(
+        name="Gender", value=GENDER_LABELS.get(character.gender or "", "-"), inline=True
+    )
     embed.add_field(name="RP Mode", value=character.rp_mode.title(), inline=True)
     embed.add_field(name="Occupation", value=_job_value(character, desired=False), inline=True)
     embed.add_field(name="Appearance", value=character.appearance or "-", inline=False)
@@ -294,9 +296,7 @@ class CharacterCog(commands.Cog):
                 district_id == constants.CAPITOL_DISTRICT_ID
                 and not characters_svc.is_capitol_authorized(user)
             ):
-                await interaction.followup.send(
-                    t("capitol_requires_authorization"), ephemeral=True
-                )
+                await interaction.followup.send(t("capitol_requires_authorization"), ephemeral=True)
                 return
             max_characters = characters_svc.effective_max_characters(user, self.bot.settings)
             count = await session.execute(
@@ -1830,7 +1830,9 @@ class CharacterCog(commands.Cog):
             )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    profile_group = app_commands.Group(name="profile", description="View or edit your character's profile")
+    profile_group = app_commands.Group(
+        name="profile", description="View or edit your character's profile"
+    )
 
     @profile_group.command(name="view", description="View a character's submitted profile")
     @app_commands.describe(character="Character name")
@@ -2192,7 +2194,9 @@ class CharacterCog(commands.Cog):
             discord_id = user.discord_id
 
         await self._disable_approval_message(interaction, f"Approved by {interaction.user.mention}")
-        await interaction.response.send_message(f"Approved **{char_name}**'s profile edit.", ephemeral=True)
+        await interaction.response.send_message(
+            f"Approved **{char_name}**'s profile edit.", ephemeral=True
+        )
 
         guild = interaction.guild
         member = guild.get_member(discord_id) if guild else None

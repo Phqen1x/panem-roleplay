@@ -75,7 +75,9 @@ async def verify_avatar_url_reachable(url: str) -> bool:
     reachable" -- fails closed, same posture as `discord_staff.
     fetch_is_staff`, since this gates whether a character can be
     created at all."""
-    async with httpx.AsyncClient(timeout=_AVATAR_URL_FETCH_TIMEOUT_SECONDS, follow_redirects=True) as client:
+    async with httpx.AsyncClient(
+        timeout=_AVATAR_URL_FETCH_TIMEOUT_SECONDS, follow_redirects=True
+    ) as client:
         try:
             response = await client.head(url)
             if response.status_code >= 400:

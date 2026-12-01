@@ -227,11 +227,11 @@ class TestHandleApprove:
 
         bot.announce_channel.send.assert_not_awaited()
 
-    async def test_already_handled_character_is_a_no_op(self, db_session, bot: FakeBot, cog: CharacterCog):
+    async def test_already_handled_character_is_a_no_op(
+        self, db_session, bot: FakeBot, cog: CharacterCog
+    ):
         bot.settings.character_announce_channel_id = 888
-        character = await _seed_character(
-            db_session, approval_notified_at=dt.datetime.now(dt.UTC)
-        )
+        character = await _seed_character(db_session, approval_notified_at=dt.datetime.now(dt.UTC))
         character.status = CharacterStatus.APPROVED.value
         await db_session.flush()
 
