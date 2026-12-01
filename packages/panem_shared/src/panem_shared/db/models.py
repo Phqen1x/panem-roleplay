@@ -750,7 +750,10 @@ class Shift(Base):
     character_id: Mapped[int] = mapped_column(
         ForeignKey("characters.id"), nullable=False, index=True
     )
-    job_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    job_id: Mapped[str] = mapped_column(String(80), nullable=False)
+    """`Character.job_title` is free-typed up to `JOB_TITLE_MAX_LEN` (80) --
+    this must be at least as wide, since `panem_sim.systems.jobs` copies
+    it straight into every shift it opens."""
     tick_opened: Mapped[int] = mapped_column(Integer, nullable=False)
     tick_due: Mapped[int] = mapped_column(Integer, nullable=False)
     completed_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -783,7 +786,7 @@ class JobHistory(Base):
     character_id: Mapped[int] = mapped_column(
         ForeignKey("characters.id"), nullable=False, index=True
     )
-    job_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    job_id: Mapped[str] = mapped_column(String(80), nullable=False)
     started_tick: Mapped[int] = mapped_column(Integer, nullable=False)
     ended_tick: Mapped[int | None] = mapped_column(Integer, nullable=True)
     reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
