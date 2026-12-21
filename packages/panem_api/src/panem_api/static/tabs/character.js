@@ -24,7 +24,7 @@
 // still returns its own `dispose()` (removes those DOM nodes) and every
 // function below that creates one calls it at the right lifecycle point,
 // mostly so a stale preview never lingers in a detached card.
-import { fetchJson, el, dropdown, setStatusText } from "./_shared.js?v=13";
+import { fetchJson, el, dropdown, setStatusText, confirmClick } from "./_shared.js?v=14";
 import { mountAvatar } from "./avatar_creator.js?v=11";
 
 const SHIFT_PHASES = ["morning", "afternoon", "evening", "night"];
@@ -350,7 +350,7 @@ function characterCard(ctx, character, catalog, { onChanged }) {
   const retireBtn = el("button", { class: "btn secondary", type: "button" }, "Retire");
   retireBtn.hidden = character.status !== "approved";
   retireBtn.addEventListener("click", async () => {
-    if (!confirm(`Retire ${character.name}? This can't be undone.`)) return;
+    if (!confirmClick(retireBtn, `Retire ${character.name}? This can't be undone.`)) return;
     try {
       await ctx.apiFetch(`/activity/dashboard/characters/${character.id}/retire`, {
         method: "POST",

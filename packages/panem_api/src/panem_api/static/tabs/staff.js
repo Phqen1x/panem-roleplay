@@ -15,7 +15,7 @@
 // use this panel, which is built to render sensibly on zero categories
 // (just the "New category" form, nothing else) rather than assuming
 // something is already there.
-import { fetchJson, el, dropdown, setStatusText } from "./_shared.js?v=13";
+import { fetchJson, el, dropdown, setStatusText, confirmClick } from "./_shared.js?v=14";
 
 // `panem_shared.enums.AfflictionStat`'s five values -- the only stats a
 // staff-authored affliction type's cure/auto-apply condition can name.
@@ -154,7 +154,7 @@ function optionRow(ctx, category, option, { onChanged }) {
   const resultLine = el("p", { class: "result-line" });
   const deleteBtn = el("button", { class: "btn secondary", type: "button" }, "Delete");
   deleteBtn.addEventListener("click", async () => {
-    if (!confirm(`Delete "${option.name}"? This can't be undone.`)) return;
+    if (!confirmClick(deleteBtn, `Delete "${option.name}"? This can't be undone.`)) return;
     try {
       await fetchJson(`/activity/dashboard/staff/layers/options/${option.id}/delete`, {
         method: "POST",
@@ -205,7 +205,7 @@ function categoryPanel(ctx, category, { onChanged }) {
 
   const deleteBtn = el("button", { class: "btn secondary", type: "button" }, "Delete category");
   deleteBtn.addEventListener("click", async () => {
-    if (!confirm(`Delete "${category.name}" and every image in it? This can't be undone.`)) return;
+    if (!confirmClick(deleteBtn, `Delete "${category.name}" and every image in it? This can't be undone.`)) return;
     try {
       await fetchJson(`/activity/dashboard/staff/layers/categories/${category.id}/delete`, {
         method: "POST",
@@ -510,7 +510,7 @@ function afflictionTypeRow(ctx, afflictionType, { onChanged }) {
 
   const deleteBtn = el("button", { class: "btn secondary", type: "button" }, "Delete");
   deleteBtn.addEventListener("click", async () => {
-    if (!confirm(`Delete "${afflictionType.name}"? This can't be undone.`)) return;
+    if (!confirmClick(deleteBtn, `Delete "${afflictionType.name}"? This can't be undone.`)) return;
     try {
       await fetchJson(`/activity/dashboard/staff/affliction-types/${afflictionType.id}/delete`, {
         method: "POST",
@@ -967,7 +967,7 @@ function characterActionsPanel(ctx) {
       killResult.textContent = "Enter a character name.";
       return;
     }
-    if (!confirm(`Kill "${name}"? This can't be undone from here.`)) return;
+    if (!confirmClick(killBtn, `Kill "${name}"? This can't be undone from here.`, { hint: killResult })) return;
     try {
       const body = await fetchJson("/activity/dashboard/staff/character/kill", {
         method: "POST",
@@ -1026,7 +1026,7 @@ function characterActionsPanel(ctx) {
       deleteResult.textContent = "Enter a character name.";
       return;
     }
-    if (!confirm(`Delete pending application "${name}"? This can't be undone.`)) return;
+    if (!confirmClick(deletePendingBtn, `Delete pending application "${name}"? This can't be undone.`, { hint: deleteResult })) return;
     try {
       const body = await fetchJson("/activity/dashboard/staff/character/delete-pending", {
         method: "POST",
@@ -1120,7 +1120,7 @@ function characterActionsPanel(ctx) {
       banResult.textContent = "Enter the player's Discord ID.";
       return;
     }
-    if (!confirm(`Ban Discord user ${targetId} from the bot?`)) return;
+    if (!confirmClick(banBtn, `Ban Discord user ${targetId} from the bot?`, { hint: banResult })) return;
     try {
       await fetchJson("/activity/dashboard/staff/ban", {
         method: "POST",
@@ -1631,8 +1631,9 @@ function ambientMusicPanel(ctx) {
         });
 
         const deleteBtn = el("button", { class: "btn lose", type: "button" }, "Delete");
+        const deleteResult = el("p", { class: "result-line" });
         deleteBtn.addEventListener("click", async () => {
-          if (!confirm(`Delete track "${track.title}"?`)) return;
+          if (!confirmClick(deleteBtn, `Delete track "${track.title}"?`, { hint: deleteResult })) return;
           try {
             await fetchJson(`/activity/dashboard/staff/ambient/${track.id}/delete`, {
               method: "POST",
@@ -1645,7 +1646,8 @@ function ambientMusicPanel(ctx) {
             }
             refreshTracks();
           } catch (err) {
-            alert(`Failed to delete track: ${err.message}`);
+            deleteResult.className = "result-line lose";
+            deleteResult.textContent = `Failed to delete track: ${err.message}`;
           }
         });
 
@@ -1653,7 +1655,8 @@ function ambientMusicPanel(ctx) {
           "div",
           { class: "field-row", style: "justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-color, rgba(197, 160, 89, 0.2)); padding: 6px 0;" },
           el("div", {}, el("strong", { text: track.title }), el("span", { class: "tab-status", style: "margin-left: 10px;" }, `[${track.scope.toUpperCase()}] ${targetText}`)),
-          el("div", { class: "btn-group" }, previewBtn, deleteBtn)
+          el("div", { class: "btn-group" }, previewBtn, deleteBtn),
+          deleteResult
         );
       });
 
@@ -2014,16 +2017,22 @@ function characterEditor(ctx, initial, { onSaved }) {
       result.textContent = "Nothing changed.";
       return;
     }
-    if ("district_id" in changes) {
-      const ok = confirm(
+    // A home-district move is the one change worth a second click (see
+    // `confirmClick`: `window.confirm()` is blocked in Discord's iframe).
+    if (
+      "district_id" in changes &&
+      !confirmClick(
+        saveBtn,
         `Move ${current.name} from ${districtLabel(current.district_id)} to ` +
-          `${districtLabel(changes.district_id)}?` +
+          `${districtLabel(changes.district_id)}? ` +
           (current.current_district_id === current.district_id
-            ? " They are at home, so they will be relocated there."
-            : " They are away from home right now, so they stay where they are.") +
-          (accessSync.checked ? " Their access to the two districts' forums will be moved." : "")
-      );
-      if (!ok) return;
+            ? "They are at home, so they will be relocated there. "
+            : "They are away from home right now, so they stay where they are. ") +
+          (accessSync.checked ? "Their access to the two districts' forums will be moved." : ""),
+        { hint: result, label: "Confirm move" }
+      )
+    ) {
+      return;
     }
     saveBtn.disabled = true;
     try {

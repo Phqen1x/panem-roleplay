@@ -4629,4 +4629,16 @@ line in the staff log channel.
 **Verified.** 50 new tests (`tests/unit/test_character_admin.py`, `TestStaffUsersAdmin` in `test_api_app.py`); CI-gated `mypy` clean. Also exercised end to end in headless Chromium against the
 real API and real `staff.js` (search, open a character, change name/age/district, confirm dialog, save, no-op
 save, name-taken error, access calls observed) with only Discord's REST helpers faked -- not against a real
-Discord server. `ASSET_VERSION` 72, `app.js?v=` 79, `dashboard.css?v=` 39 (bumped past `main`'s when the two were merged).
+Discord server. `ASSET_VERSION` 73, `app.js?v=` 80, `dashboard.css?v=` 39 (bumped past `main`'s when the two were merged).
+
+The district-move confirmation is an in-page second click ("Confirm move"), not a `window.confirm()` dialog: modal
+dialogs are blocked inside Discord's Activity iframe, where `confirm()` returns false without showing anything, which
+made the Save button appear dead for exactly the change that needed confirming.
+
+**No browser dialogs in the dashboard.** Every destructive button (retire a character, delete layer options/categories,
+affliction types, ambient tracks, history people/entries, pending applications; Kill; Ban; a district move) now goes
+through `confirmClick()` in `static/tabs/_shared.js`: the first click shows the question and relabels the button
+"Confirm ...", a second click on the same button performs the action, and clicking elsewhere, Escape, or 10 seconds
+cancels. `window.confirm()`/`alert()`/`prompt()` must not be used under `static/` (they are blocked in the Activity
+iframe, which the original reports inferred from the symptom; it has not been checked inside a real Discord client).
+`_shared.js` imports are `?v=14`, `ASSET_VERSION` 74, `app.js?v=` 81.

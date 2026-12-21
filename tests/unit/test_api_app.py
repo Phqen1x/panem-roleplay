@@ -6753,6 +6753,7 @@ class TestDashboardTrade:
                 assert r_delete.status_code == 200
                 assert r_delete.json() == {"deleted": True}
 
+
 def _guild_member(discord_id: int, username: str, *, nick: str | None = None) -> dict:
     return {
         "user": {"id": str(discord_id), "username": username, "global_name": username.title()},
@@ -6992,7 +6993,10 @@ class TestStaffUsersAdmin:
             400,
             error_message("invalid_district"),
         )
-        assert (empty.status_code, empty.json()["detail"]) == (400, error_message("nothing_to_change"))
+        assert (empty.status_code, empty.json()["detail"]) == (
+            400,
+            error_message("nothing_to_change"),
+        )
 
     # ----------------------------------------------------- district change
 
@@ -7076,9 +7080,7 @@ class TestStaffUsersAdmin:
         char_id = await seed_character(db_session_factory, discord_id=555)
         with (
             patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)),
-            patch.object(
-                discord_staff, "set_member_channel_access", AsyncMock(return_value=False)
-            ),
+            patch.object(discord_staff, "set_member_channel_access", AsyncMock(return_value=False)),
         ):
             response = await self._patch(staff_app, char_id, district_id=0)
         assert response.status_code == 200
