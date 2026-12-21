@@ -457,6 +457,66 @@ export function el(tag, attrs, ...children) {
   return node;
 }
 
+// Two-step confirmation for destructive buttons, in the page itself.
+//
+// Never use `window.confirm()`/`alert()`/`prompt()` in the dashboard: it
+// runs inside Discord's Activity iframe, where browsers' modal dialogs are
+// blocked -- `confirm()` returns false without showing anything, so a
+// `if (!confirm(...)) return;` guard makes the button silently do nothing.
+//
+// Call it first thing in the click handler:
+//
+//     if (!confirmClick(btn, `Delete "${name}"? This can't be undone.`)) return;
+//
+// The first click returns false, shows `message` next to the button (or in
+// `hint`, if you pass an existing element) and relabels the button
+// "Confirm <label>" (or `label`). A second click on that same button, while `message` is
+// unchanged, returns true and the handler goes on. The prompt is withdrawn,
+// and nothing is performed, when the button loses focus (the user went to
+// edit a field or press something else), on Escape, or after `timeoutMs`.
+// Put anything the action depends on (the typed character name, say) into
+// `message`: if it changes between the clicks, the second click re-asks.
+const armedConfirms = new WeakMap();
+
+export function confirmClick(button, message, { hint = null, label: confirmLabel = null, timeoutMs = 10000 } = {}) {
+  const armed = armedConfirms.get(button);
+  if (armed && armed.message === message) {
+    armed.disarm();
+    return true;
+  }
+  if (armed) armed.disarm();
+
+  const label = button.textContent;
+  const ownHint = hint === null;
+  const note = ownHint ? el("p", { class: "result-line", role: "alert" }) : hint;
+  note.className = "result-line";
+  const armedLabel = confirmLabel || `Confirm ${label.toLowerCase()}`;
+  note.textContent = `${message} Click "${armedLabel}" to proceed, or click elsewhere to cancel.`;
+  if (ownHint) button.after(note);
+  button.textContent = armedLabel;
+
+  const onKey = (event) => {
+    if (event.key === "Escape") disarm();
+  };
+  const timer = setTimeout(() => disarm(), timeoutMs);
+  function disarm() {
+    clearTimeout(timer);
+    button.removeEventListener("blur", disarm);
+    button.removeEventListener("keydown", onKey);
+    armedConfirms.delete(button);
+    button.textContent = label;
+    if (ownHint) note.remove();
+    else {
+      note.textContent = "";
+      note.className = "result-line";
+    }
+  }
+  button.addEventListener("blur", disarm);
+  button.addEventListener("keydown", onKey);
+  armedConfirms.set(button, { message, disarm });
+  return false;
+}
+
 export function renderTabIcon(tabName) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", "0 0 24 24");

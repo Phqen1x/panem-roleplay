@@ -23,7 +23,7 @@
 // Every textarea on this tab (district notes and both nation-wide panels
 // alike) auto-expands to fit its content via `resizeTextarea`/
 // `setTextareaValue` below, rather than scrolling within a fixed-height box.
-import { el, fetchJson, setStatusText } from "./_shared.js?v=13";
+import { el, fetchJson, setStatusText, confirmClick } from "./_shared.js?v=14";
 
 const DISTRICT_IDS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 
@@ -290,7 +290,7 @@ function personRow(ctx, person, { onChanged }) {
   });
 
   deleteBtn.addEventListener("click", async () => {
-    if (!confirm(`Remove ${person.name} from this district's victor/mentor list?`)) return;
+    if (!confirmClick(deleteBtn, `Remove ${person.name} from this district's victor/mentor list?`)) return;
     try {
       await fetchJson(`/activity/dashboard/history/people/${person.id}/delete`, {
         method: "POST",
@@ -432,7 +432,7 @@ function panemHistoryEntryRow(ctx, entry, { onDeleted }) {
   const deleteBtn = el("button", { class: "btn secondary", type: "button" }, "Delete");
 
   deleteBtn.addEventListener("click", async () => {
-    if (!confirm("Remove this history entry for good?")) return;
+    if (!confirmClick(deleteBtn, "Remove this history entry for good?")) return;
     try {
       await fetchJson(`/activity/dashboard/history/panem-history/${entry.id}/delete`, {
         method: "POST",
