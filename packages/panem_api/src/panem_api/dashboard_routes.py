@@ -33,7 +33,6 @@ import json
 import random
 import secrets
 import uuid
-from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
 
@@ -4098,16 +4097,18 @@ class StaffEditCharacterRequest(BaseModel):
     job_title: str | None = None
     shift_phase: str | None = None
     proxy_tag: str | None = None
-    # Also move the player's Discord district role (best effort, through
-    # Discord's REST API) when the home district changes -- the role is what
-    # gates the district's forum, so without it the character would be in a
-    # district whose channels their account can't see.
-    sync_roles: bool = True
+    # Also move the player's access to the districts' forums (best effort,
+    # through Discord's REST API) when the home district changes. Access is a
+    # per-member permission on a district's forum, granted when a character
+    # is approved (`panem_bot.cogs.characters._handle_approve`) -- so without
+    # this the character would live in a district whose forum their account
+    # can't post in, and still be able to post in the one they left.
+    sync_access: bool = True
 
 
-class StaffRoleSyncResult(BaseModel):
-    removed: bool | None = None
-    added: bool | None = None
+class StaffAccessSyncResult(BaseModel):
+    granted: bool | None = None
+    revoked: bool | None = None
     note: str | None = None
 
 
@@ -4115,7 +4116,7 @@ class StaffEditCharacterResponse(BaseModel):
     character: StaffCharacterAdminView
     changed: list[str]
     warnings: list[str]
-    roles: StaffRoleSyncResult | None = None
+    access: StaffAccessSyncResult | None = None
 
 
 class StaffGiveMasteryRequest(BaseModel):
@@ -4540,7 +4541,6 @@ def build_staff_router(
     staff_role_ids: frozenset[int] = frozenset(),
     staff_user_ids: frozenset[int] = frozenset(),
     log_channel_id: int = 0,
-    district_role_overrides: Mapping[int, int] | None = None,
     roleplay_role_id: int = 0,
 ) -> APIRouter:
     """The Staff tab's REST surface -- the dashboard equivalent of `/staff
@@ -5133,92 +5133,57 @@ def build_staff_router(
                 )
         return StaffUserSearchResponse(query=query, results=results, discord_lookup=discord_lookup)
 
-    def _role_id_for_district(district_id: int, roles: list[dict[str, object]]) -> int | None:
-        """The role gating a district's forum, resolved the way the bot and
-        `scripts/setup_guild.py` resolve it: an `.env` override id if one is
-        set, otherwise the role named after the district."""
-        override = (district_role_overrides or {}).get(district_id, 0)
-        if override:
-            return override
-        district = content.districts.get(district_id)
-        if district is None:
-            return None
-        for role in roles:
-            if role.get("name") == district.name and str(role.get("id", "")).isdigit():
-                return int(str(role["id"]))
-        return None
-
-    async def _sync_district_roles(
+    async def _sync_forum_access(
         *,
         owner_discord_id: int,
-        old_district_id: int,
-        new_district_id: int,
-        keep_old_role: bool,
+        old_forum_id: int | None,
+        new_forum_id: int | None,
+        keep_old: bool,
         staff_discord_id: int,
         character_name: str,
-    ) -> StaffRoleSyncResult:
-        if not discord_token or not discord_guild_id:
-            return StaffRoleSyncResult(
-                note="Discord isn't configured here; roles were not changed."
+    ) -> StaffAccessSyncResult:
+        """Move the player's per-member view+post access from the old
+        district's forum to the new one's (see `StaffEditCharacterRequest.
+        sync_access`). The old forum's access is kept when the player has
+        another approved character living in that district."""
+        if not discord_token:
+            return StaffAccessSyncResult(
+                note="Discord isn't configured here; forum access was not changed."
             )
-        member = await discord_staff.fetch_member(
-            owner_discord_id, bot_token=discord_token, guild_id=discord_guild_id
-        )
-        if member is None:
-            return StaffRoleSyncResult(
-                note="Couldn't find this player in the Discord server; roles were not changed."
-            )
-        roles = await discord_staff.fetch_guild_roles(
-            bot_token=discord_token, guild_id=discord_guild_id
-        )
-        if roles is None:
-            return StaffRoleSyncResult(
-                note="Couldn't read the server's roles from Discord; roles were not changed."
-            )
-        reason = (
-            f"Panem staff {staff_discord_id}: moved {character_name} to district {new_district_id}"
-        )
-        result = StaffRoleSyncResult()
+        reason = f"Panem staff {staff_discord_id}: moved {character_name}'s home district"
+        result = StaffAccessSyncResult()
         notes: list[str] = []
-        held = {int(r) for r in member.get("roles", [])}
 
-        new_role = _role_id_for_district(new_district_id, roles)
-        if new_role is None:
-            notes.append("No Discord role found for the new district.")
-        elif new_role in held:
-            result.added = True
+        if new_forum_id is None:
+            notes.append("The new district has no registered forum channel.")
         else:
-            result.added = await discord_staff.set_member_role(
+            result.granted = await discord_staff.set_member_channel_access(
+                new_forum_id,
                 owner_discord_id,
-                new_role,
-                add=True,
                 bot_token=discord_token,
-                guild_id=discord_guild_id,
+                grant=True,
                 reason=reason,
             )
-            if not result.added:
+            if not result.granted:
                 notes.append(
-                    "Couldn't add the new district role (check the bot's Manage Roles permission)."
+                    "Couldn't give them access to the new forum (is the player in the server, "
+                    "and does the bot have Manage Channels/Permissions there?)."
                 )
 
-        old_role = _role_id_for_district(old_district_id, roles)
-        if keep_old_role:
-            notes.append("Kept the old district role: they have another character there.")
-        elif old_role is None:
-            notes.append("No Discord role found for the old district.")
-        elif old_role not in held:
-            result.removed = True
+        if keep_old:
+            notes.append("Kept the old forum access: they have another approved character there.")
+        elif old_forum_id is None:
+            notes.append("The old district has no registered forum channel.")
         else:
-            result.removed = await discord_staff.set_member_role(
+            result.revoked = await discord_staff.set_member_channel_access(
+                old_forum_id,
                 owner_discord_id,
-                old_role,
-                add=False,
                 bot_token=discord_token,
-                guild_id=discord_guild_id,
+                grant=False,
                 reason=reason,
             )
-            if not result.removed:
-                notes.append("Couldn't remove the old district role.")
+            if not result.revoked:
+                notes.append("Couldn't remove their access to the old forum.")
         result.note = " ".join(notes) or None
         return result
 
@@ -5253,9 +5218,12 @@ def build_staff_router(
 
             owner = await session.get(User, character.user_id)
             owner_discord_id = owner.discord_id if owner is not None else 0
-            keep_old_role = False
-            if edit.district_changed:
-                keep_old_role = (
+            keep_old = False
+            old_forum_id: int | None = None
+            new_forum_id: int | None = None
+            character_approved = character.status == CharacterStatus.APPROVED.value
+            if edit.district_changed and character_approved:
+                keep_old = (
                     await session.execute(
                         select(func.count())
                         .select_from(Character)
@@ -5263,12 +5231,25 @@ def build_staff_router(
                             Character.user_id == character.user_id,
                             Character.id != character.id,
                             Character.district_id == edit.old_district_id,
-                            Character.status.in_(
-                                [CharacterStatus.PENDING.value, CharacterStatus.APPROVED.value]
-                            ),
+                            Character.status == CharacterStatus.APPROVED.value,
                         )
                     )
                 ).scalar_one() > 0
+                forums = {
+                    row.district_id: row.channel_id
+                    for row in (
+                        await session.execute(
+                            select(DiscordChannel).where(
+                                DiscordChannel.kind == ChannelKind.FORUM.value,
+                                DiscordChannel.district_id.in_(
+                                    [edit.old_district_id, edit.new_district_id]
+                                ),
+                            )
+                        )
+                    ).scalars()
+                }
+                old_forum_id = forums.get(edit.old_district_id)
+                new_forum_id = forums.get(edit.new_district_id)
             if edit.changes:
                 session.add(
                     StaffAction(
@@ -5284,17 +5265,24 @@ def build_staff_router(
             view = _staff_character_view(character)
             character_name = character.name
 
-        roles: StaffRoleSyncResult | None = None
-        if edit.district_changed and body.sync_roles and owner_discord_id:
-            assert edit.new_district_id is not None
-            roles = await _sync_district_roles(
-                owner_discord_id=owner_discord_id,
-                old_district_id=edit.old_district_id,
-                new_district_id=edit.new_district_id,
-                keep_old_role=keep_old_role,
-                staff_discord_id=body.discord_id,
-                character_name=character_name,
-            )
+        access: StaffAccessSyncResult | None = None
+        if edit.district_changed and body.sync_access and owner_discord_id:
+            if not character_approved:
+                # Forum access is granted on approval, so a pending/retired/
+                # dead character never had any to move.
+                access = StaffAccessSyncResult(
+                    note="This character isn't approved, so no forum access was changed "
+                    "(it's granted when a character is approved)."
+                )
+            else:
+                access = await _sync_forum_access(
+                    owner_discord_id=owner_discord_id,
+                    old_forum_id=old_forum_id,
+                    new_forum_id=new_forum_id,
+                    keep_old=keep_old,
+                    staff_discord_id=body.discord_id,
+                    character_name=character_name,
+                )
         if edit.changes:
 
             def _short(value: object) -> str:
@@ -5317,7 +5305,7 @@ def build_staff_router(
             character=view,
             changed=sorted(edit.changes),
             warnings=edit.warnings,
-            roles=roles,
+            access=access,
         )
 
     @router.get("/goods", response_model=list[StaffGoodOption])

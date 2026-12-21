@@ -26,6 +26,10 @@ DISCORD_API_BASE = "https://discord.com/api/v10"
 # dependency (no gateway connection, see this module's docstring), so
 # this is a hand-kept constant rather than a `discord.Permissions` flag.
 _VIEW_CHANNEL = 1 << 10
+_SEND_MESSAGES = 1 << 11
+_SEND_MESSAGES_IN_THREADS = 1 << 38
+# What `_handle_approve` grants a member on their own district's forum.
+_MEMBER_FORUM_ACCESS = _VIEW_CHANNEL | _SEND_MESSAGES | _SEND_MESSAGES_IN_THREADS
 
 
 def _auth(bot_token: str) -> dict[str, str]:
@@ -93,50 +97,57 @@ async def search_members(
     return [m for m in data if isinstance(m, dict)] if isinstance(data, list) else None
 
 
-async def fetch_guild_roles(*, bot_token: str, guild_id: int) -> list[dict[str, Any]] | None:
-    if not bot_token or not guild_id:
-        return None
-    url = f"{DISCORD_API_BASE}/guilds/{guild_id}/roles"
-    async with httpx.AsyncClient() as http_client:
-        try:
-            response = await http_client.get(url, headers=_auth(bot_token))
-        except httpx.HTTPError as exc:
-            logger.warning("guild_roles_failed", error=str(exc))
-            return None
-    if response.status_code != 200:
-        return None
-    data = response.json()
-    return [r for r in data if isinstance(r, dict)] if isinstance(data, list) else None
-
-
-async def set_member_role(
-    discord_id: int,
-    role_id: int,
+async def set_member_channel_access(
+    channel_id: int,
+    member_id: int,
     *,
-    add: bool,
     bot_token: str,
-    guild_id: int,
+    grant: bool,
     reason: str,
 ) -> bool:
-    """Grant (`add=True`) or revoke a role. `True` on success. Needs the bot
-    to hold Manage Roles with a role above the one being changed; a failure
-    is reported to the caller rather than raised, since role sync is a
-    best-effort follow-on to a database change that already succeeded."""
-    if not bot_token or not guild_id:
+    """Grant or revoke one member's view+post access to a channel -- the
+    REST counterpart of `panem_bot.cogs.characters.CharactersCog._grant_
+    district_forum_access`, which is how a character's district forum is
+    opened to its player now that there are no district roles. `grant=True`
+    sets a member permission overwrite allowing view/send/send-in-threads
+    (merged with whatever that member's overwrite already allowed or
+    denied, rather than replacing it); `grant=False` deletes the member's
+    overwrite entirely, which leaves any role-level view-only access (the
+    roleplay role) untouched. `True` on success; failures are logged and
+    reported to the caller rather than raised, since this follows a
+    database change that already succeeded."""
+    if not bot_token or not channel_id or not member_id:
         return False
-    url = f"{DISCORD_API_BASE}/guilds/{guild_id}/members/{discord_id}/roles/{role_id}"
+    url = f"{DISCORD_API_BASE}/channels/{channel_id}/permissions/{member_id}"
     headers = {**_auth(bot_token), "X-Audit-Log-Reason": reason[:400]}
     async with httpx.AsyncClient() as http_client:
         try:
-            response = await (http_client.put if add else http_client.delete)(url, headers=headers)
+            if not grant:
+                response = await http_client.delete(url, headers=headers)
+                # 404 == there was no overwrite to remove: already revoked.
+                return response.status_code in (200, 204, 404)
+            allow, deny = _MEMBER_FORUM_ACCESS, 0
+            channel = await http_client.get(
+                f"{DISCORD_API_BASE}/channels/{channel_id}", headers=_auth(bot_token)
+            )
+            if channel.status_code == 200:
+                for overwrite in channel.json().get("permission_overwrites", []):
+                    if overwrite.get("type") == 1 and int(overwrite.get("id", 0)) == member_id:
+                        allow |= int(overwrite.get("allow", 0))
+                        deny = int(overwrite.get("deny", 0)) & ~_MEMBER_FORUM_ACCESS
+            response = await http_client.put(
+                url,
+                json={"allow": str(allow), "deny": str(deny), "type": 1},
+                headers=headers,
+            )
         except httpx.HTTPError as exc:
-            logger.warning("member_role_update_failed", discord_id=discord_id, error=str(exc))
+            logger.warning("member_channel_access_failed", channel_id=channel_id, error=str(exc))
             return False
-    if response.status_code >= 300:
+    if response.status_code not in (200, 204):
         logger.warning(
-            "member_role_update_failed",
-            discord_id=discord_id,
-            role_id=role_id,
+            "member_channel_access_failed",
+            channel_id=channel_id,
+            member_id=member_id,
             status=response.status_code,
         )
         return False

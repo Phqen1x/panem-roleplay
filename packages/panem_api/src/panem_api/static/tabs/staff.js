@@ -1956,7 +1956,7 @@ function characterEditor(ctx, initial, { onSaved }) {
   const jobInput = el("input", { type: "text", maxlength: "80", placeholder: "(no job)" });
   const phaseSelect = dropdown(USER_SHIFT_PHASE_OPTIONS);
   const tagInput = el("input", { type: "text", maxlength: "12", placeholder: "(none)" });
-  const roleSync = el("input", { type: "checkbox", checked: "checked" });
+  const accessSync = el("input", { type: "checkbox", checked: "checked" });
   const info = el("p", { class: "tab-status" });
   const result = el("p", { class: "result-line" });
   const saveBtn = el("button", { class: "btn", type: "button" }, "Save changes");
@@ -2021,7 +2021,7 @@ function characterEditor(ctx, initial, { onSaved }) {
           (current.current_district_id === current.district_id
             ? " They are at home, so they will be relocated there."
             : " They are away from home right now, so they stay where they are.") +
-          (roleSync.checked ? " Their Discord district role will be swapped." : "")
+          (accessSync.checked ? " Their access to the two districts' forums will be moved." : "")
       );
       if (!ok) return;
     }
@@ -2033,21 +2033,21 @@ function characterEditor(ctx, initial, { onSaved }) {
         body: JSON.stringify({
           discord_id: ctx.discordId(),
           ...changes,
-          sync_roles: roleSync.checked,
+          sync_access: accessSync.checked,
         }),
       });
       fill(body.character);
       onSaved(body.character);
       const notes = [...body.warnings];
-      if (body.roles && body.roles.note) notes.push(body.roles.note);
+      if (body.access && body.access.note) notes.push(body.access.note);
       result.className = "result-line win";
       result.textContent =
         body.changed.length === 0
           ? "Nothing changed."
           : `Saved: ${body.changed.join(", ")}.` +
-            (body.roles
-              ? ` Discord roles: ${body.roles.added ? "new added" : "new not added"}, ` +
-                `${body.roles.removed ? "old removed" : "old not removed"}.`
+            (body.access
+              ? ` Forum access: ${body.access.granted ? "new granted" : "new not granted"}, ` +
+                `${body.access.revoked ? "old removed" : "old not removed"}.`
               : "") +
             (notes.length ? ` ${notes.join(" ")}` : "");
     } catch (err) {
@@ -2075,9 +2075,9 @@ function characterEditor(ctx, initial, { onSaved }) {
     el(
       "div",
       { class: "field-row" },
-      el("label", { text: "Discord role" }),
-      roleSync,
-      el("span", { class: "tab-status", text: "Move their district role with the character" })
+      el("label", { text: "Forum access" }),
+      accessSync,
+      el("span", { class: "tab-status", text: "Move their district forum access with the character" })
     ),
     el("div", { class: "field-row" }, saveBtn),
     result
