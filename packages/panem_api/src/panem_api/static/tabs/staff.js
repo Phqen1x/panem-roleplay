@@ -1960,6 +1960,20 @@ function characterEditor(ctx, initial, { onSaved }) {
   const info = el("p", { class: "tab-status" });
   const result = el("p", { class: "result-line" });
   const saveBtn = el("button", { class: "btn", type: "button" }, "Save changes");
+  let confirmedKey = null;
+
+  function resetConfirm() {
+    confirmedKey = null;
+    saveBtn.textContent = "Save changes";
+  }
+  // Editing anything after the "Confirm move" prompt withdraws it.
+  for (const input of [nameInput, ageInput, appearanceInput, backstoryInput, jobInput, tagInput]) {
+    input.addEventListener("input", resetConfirm);
+  }
+  for (const select of [genderSelect, districtSelect, phaseSelect]) {
+    select.addEventListener("change", resetConfirm);
+  }
+  accessSync.addEventListener("change", resetConfirm);
 
   function fill(character) {
     current = character;
@@ -2014,17 +2028,30 @@ function characterEditor(ctx, initial, { onSaved }) {
       result.textContent = "Nothing changed.";
       return;
     }
+    // A home-district move is the one change worth a second click. Confirmed
+    // in the page itself, not with `window.confirm()`: browsers' modal
+    // dialogs are blocked inside Discord's Activity iframe, where `confirm()`
+    // returns false without showing anything -- which made this button look
+    // dead. The same save, repeated unchanged, is the confirmation; editing
+    // the form in between cancels it.
     if ("district_id" in changes) {
-      const ok = confirm(
-        `Move ${current.name} from ${districtLabel(current.district_id)} to ` +
-          `${districtLabel(changes.district_id)}?` +
+      const key = JSON.stringify([changes, accessSync.checked]);
+      if (confirmedKey !== key) {
+        confirmedKey = key;
+        saveBtn.textContent = "Confirm move";
+        result.className = "result-line";
+        result.textContent =
+          `Move ${current.name} from ${districtLabel(current.district_id)} to ` +
+          `${districtLabel(changes.district_id)}? ` +
           (current.current_district_id === current.district_id
-            ? " They are at home, so they will be relocated there."
-            : " They are away from home right now, so they stay where they are.") +
-          (accessSync.checked ? " Their access to the two districts' forums will be moved." : "")
-      );
-      if (!ok) return;
+            ? "They are at home, so they will be relocated there. "
+            : "They are away from home right now, so they stay where they are. ") +
+          (accessSync.checked ? "Their access to the two districts' forums will be moved. " : "") +
+          'Click "Confirm move" to apply, or change the form to cancel.';
+        return;
+      }
     }
+    resetConfirm();
     saveBtn.disabled = true;
     try {
       const body = await fetchJson(`/activity/dashboard/staff/characters/${current.id}`, {
