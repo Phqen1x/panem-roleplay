@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from panem_bot import redis_keys
 from panem_bot.errors import NotAllowed
+from panem_bot.narrator import send_vitals_low_dm
 from panem_bot.outbound import OutboundMessage, SendPriority
 from panem_bot.services import dialogue as dialogue_svc
 from panem_bot.services import engagements as engagements_svc
@@ -27,9 +28,11 @@ from panem_bot.services import shifts as shifts_svc
 from panem_bot.services import voice as voice_svc
 from panem_bot.strings import t
 from panem_shared import audio, constants, hostility, relationships
+from panem_shared import feature_flags as feature_flags_svc
 from panem_shared.db.models import (
     Character,
     DialogueLog,
+    DialogueSettings,
     DiscordChannel,
     DistrictLore,
     DistrictState,
@@ -44,6 +47,7 @@ from panem_shared.db.models import (
 )
 from panem_shared.enums import ChannelKind, CharacterStatus, OwnerKind, RpMode
 from panem_shared.relationships import relationship_key
+from panem_shared.vitals import Severity
 
 logger = structlog.get_logger()
 
@@ -171,7 +175,7 @@ class ProxyCog(commands.Cog):
 
     async def _apply_rp_credit(
         self, session: AsyncSession, character: Character, scene: Scene, content: str
-    ) -> None:
+    ) -> tuple[Severity, float] | None:
         """FR-PRX-7: a long-enough proxied message completes an open shift
         with no separate command needed, counted as a win. Jobs are
         free-typed now (no catalog `workplace` to tag a scene against), so
@@ -188,7 +192,12 @@ class ProxyCog(commands.Cog):
         other players and NPCs," and RP is the interaction signal this
         codebase already has a length gate for (`meets_rp_credit`), so it
         doubles as the fatigue-interaction gate too rather than inventing
-        a second threshold.
+        a second threshold. Returns the `(severity, percent_remaining)`
+        `dock_fatigue` reports if this dock crossed a new low-vitals
+        threshold, so `on_message` can DM the owner once the DB session
+        it's running inside has closed -- `None` otherwise, including
+        every early-return path below (there's nothing left to report by
+        then, `dock_fatigue` already ran).
 
         Same qualifying message also trickles `sanity` back up by
         `SANITY_GAIN_PER_INTERACTION` (Simulation mode only -- Life/Story
@@ -199,8 +208,11 @@ class ProxyCog(commands.Cog):
         character.last_active_tick = current_tick
 
         qualifies = shifts_svc.meets_rp_credit(content)
+        fatigue_crossing: tuple[Severity, float] | None = None
         if qualifies:
-            housing_svc.dock_fatigue(character, constants.FATIGUE_COST_PER_INTERACTION)
+            fatigue_crossing = housing_svc.dock_fatigue(
+                character, constants.FATIGUE_COST_PER_INTERACTION
+            )
             if character.rp_mode == RpMode.SIMULATION.value:
                 character.sanity = min(
                     constants.SANITY_MAX,
@@ -208,13 +220,13 @@ class ProxyCog(commands.Cog):
                 )
 
         if not qualifies:
-            return
+            return fatigue_crossing
 
         open_shift = await shifts_svc.get_or_open_shift_for_character(
             session, character, current_tick
         )
         if open_shift is None:
-            return
+            return fatigue_crossing
         if not shifts_svc.can_earn_rp_credit_anywhere(
             character
         ) and not shifts_svc.can_work_from_current_location(character, current_tick):
@@ -225,7 +237,7 @@ class ProxyCog(commands.Cog):
             # enforces. A character RPing away from home still gets the
             # fatigue/sanity credit above; their open shift just isn't
             # silently completed by it.
-            return
+            return fatigue_crossing
 
         bot_content = self.bot.content  # type: ignore[attr-defined]
         district = bot_content.district(character.district_id)
@@ -236,6 +248,7 @@ class ProxyCog(commands.Cog):
             character, district, won=True, market_multiplier=market_multiplier
         )
         shifts_svc.apply_shift_outcome(open_shift, character, outcome, won=True, tick=current_tick)
+        return fatigue_crossing
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
@@ -355,12 +368,24 @@ class ProxyCog(commands.Cog):
             webhook_row = forum_registered
             attachments = [await a.to_file() for a in message.attachments]
 
+            fatigue_crossing: tuple[Severity, float] | None = None
             if scene is not None:
                 scene.last_message_at = dt.datetime.now(dt.UTC)
                 pinned_location = proxy_svc.scene_location_id(scene)
                 if pinned_location is not None:
                     character.location_id = pinned_location
-                await self._apply_rp_credit(session, character, scene, content)
+                fatigue_crossing = await self._apply_rp_credit(session, character, scene, content)
+            character_id = character.id
+
+        if fatigue_crossing is not None:
+            severity, percent_remaining = fatigue_crossing
+            await send_vitals_low_dm(
+                self.bot,  # type: ignore[arg-type]
+                character_id=character_id,
+                vital="fatigue",
+                severity=severity,
+                percent_remaining=percent_remaining,
+            )
 
         with contextlib.suppress(discord.HTTPException):
             await message.delete()
@@ -376,8 +401,23 @@ class ProxyCog(commands.Cog):
         # (`/talk`/`/engage` can attach NPCs to *any* scene -- an ambient
         # thread, an open `/scene`, not just a dedicated `SceneKind.
         # ENGAGEMENT` thread -- see `cogs/dialogue.py`'s docstring), not
-        # merely that the scene's `kind` is ENGAGEMENT.
-        is_engagement = scene is not None and bool(scene.participants.get("npcs"))
+        # merely that the scene's `kind` is ENGAGEMENT. If an admin has
+        # since disabled/restricted NPC interaction (`/staff feature set
+        # npc_interaction`), an already-joined NPC just goes quiet rather
+        # than erroring on every message in what's likely an old thread --
+        # the flag's real job is stopping *new* `/talk`/`/engage` NPC
+        # invites, which are gated loudly at their own command instead.
+        npc_scene = scene is not None and bool(scene.participants.get("npcs"))
+        npc_interaction_ok = True
+        if npc_scene:
+            author_is_staff = isinstance(
+                message.author, discord.Member
+            ) and await self.bot.is_staff(message.author)  # type: ignore[attr-defined]
+            flag_state = await feature_flags_svc.get_state(
+                session, feature_flags_svc.NPC_INTERACTION
+            )
+            npc_interaction_ok = feature_flags_svc.is_allowed(flag_state, is_staff=author_is_staff)
+        is_engagement = npc_scene and npc_interaction_ok
 
         async def send_chunk(chunk: str, files: list[discord.File], *, is_last: bool) -> None:
             sent = await webhook.send(
@@ -604,6 +644,8 @@ class ProxyCog(commands.Cog):
             history_entries = (await session.execute(select(PanemHistoryEntry))).scalars().all()
             world_lore = await session.get(WorldLoreSettings, 1)
             world_notes = world_lore.alternate_universe_notes if world_lore is not None else None
+            dialogue_settings = await session.get(DialogueSettings, 1)
+            dialogue_enabled = dialogue_settings is None or dialogue_settings.enabled
 
             # A hostile action (spitting on, hitting, attacking, or
             # otherwise harming/annoying an NPC) tanks that NPC's opinion
@@ -635,6 +677,9 @@ class ProxyCog(commands.Cog):
                         ttl_seconds=self.bot.settings.tick_interval_seconds * 2,  # type: ignore[attr-defined]
                     )
                 except NotAllowed:
+                    continue
+
+                if not dialogue_enabled:
                     continue
 
                 key = relationship_key(
@@ -713,7 +758,10 @@ class ProxyCog(commands.Cog):
                     district_on_edge=jail_svc.is_crackdown_active(district_state, current_tick),
                     district_lore=district_lore,
                     is_black_market_contact=is_black_market_contact,
+                    dialogue_enabled=dialogue_enabled,
                 )
+                if reply is None:
+                    continue
 
                 sent = await webhook.send(
                     reply,
@@ -810,6 +858,7 @@ class ProxyCog(commands.Cog):
                     staff_discord_id=payload.user_id,
                     action="proxy_delete",
                     target=str(payload.message_id),
+                    target_label=channel.mention,
                     payload={"thread_id": payload.channel_id},
                 )
 

@@ -7,7 +7,6 @@ import datetime as dt
 import random
 import re
 import uuid
-
 from pathlib import Path
 
 import discord
@@ -25,13 +24,21 @@ from panem_bot.services import shifts as shifts_svc
 from panem_bot.services.staff import log_staff_action
 from panem_bot.strings import t
 from panem_bot.views import GENDER_LABELS
-from panem_shared import ambient as ambient_svc, constants, job_levels
+from panem_shared import ambient as ambient_svc
+from panem_shared import bulletin as bulletin_svc
+from panem_shared import constants, job_levels
+from panem_shared import feature_flags as feature_flags_svc
+from panem_shared import global_events as global_events_svc
 from panem_shared import lore as lore_svc
 from panem_shared.content.traits import speech_tone
 from panem_shared.db.models import (
     Character,
+    DialogueSettings,
+    DiscordChannel,
     DistrictState,
     EngagementSettings,
+    ExhaustionSettings,
+    GlobalEvent,
     Inventory,
     Npc,
     Property,
@@ -40,9 +47,12 @@ from panem_shared.db.models import (
     WorldClock,
 )
 from panem_shared.enums import (
+    BulletinSourceKind,
+    ChannelKind,
     CharacterStatus,
     DayPhase,
     Gender,
+    GlobalEventStatus,
     JobLevel,
     OwnerKind,
     Position,
@@ -50,6 +60,20 @@ from panem_shared.enums import (
 )
 
 MESSAGE_LINK_RE = re.compile(r"/channels/(\d+)/(\d+)/(\d+)$")
+
+_FEATURE_STATE_CHOICES = [
+    app_commands.Choice(
+        name="Enabled -- everyone", value=feature_flags_svc.FlagState.ENABLED.value
+    ),
+    app_commands.Choice(
+        name="Staff only -- blocked/hidden for everyone else",
+        value=feature_flags_svc.FlagState.STAFF_ONLY.value,
+    ),
+    app_commands.Choice(
+        name="Disabled -- blocked/hidden for everyone, staff included",
+        value=feature_flags_svc.FlagState.DISABLED.value,
+    ),
+]
 
 
 async def _is_staff(interaction: discord.Interaction) -> bool:
@@ -82,6 +106,15 @@ class StaffCog(commands.Cog):
     engagement_group = app_commands.Group(
         name="engagement", description="Tune NPC engagement settings", parent=group
     )
+    exhaustion_group = app_commands.Group(
+        name="exhaustion", description="Tune the passed-out-from-exhaustion duration", parent=group
+    )
+    dialogue_group = app_commands.Group(
+        name="dialogue", description="Silence or restore all NPC dialogue guild-wide", parent=group
+    )
+    channel_group = app_commands.Group(
+        name="channel", description="Lock/unlock a channel's visibility for a role", parent=group
+    )
     npc_group = app_commands.Group(
         name="npc", description="Add NPCs and edit their identity retroactively", parent=group
     )
@@ -93,6 +126,21 @@ class StaffCog(commands.Cog):
     music_group = app_commands.Group(
         name="music",
         description="Manage activity ambient music tracks",
+        parent=group,
+    )
+    event_group = app_commands.Group(
+        name="event",
+        description="Schedule and manage global (hobby-competition) events",
+        parent=group,
+    )
+    feature_group = app_commands.Group(
+        name="feature",
+        description="Toggle beta tabs/commands/systems for players without a redeploy",
+        parent=group,
+    )
+    capitol_group = app_commands.Group(
+        name="capitol",
+        description="Allow/disallow a specific user to create a Capitol character",
         parent=group,
     )
 
@@ -136,12 +184,17 @@ class StaffCog(commands.Cog):
 
         district_name = self.bot.content.district(district).name  # type: ignore[attr-defined]
         fence = next(
-            (npc for npc in self.bot.content.npcs.values() if npc.district == district and npc.black_market_contact),
+            (
+                npc
+                for npc in self.bot.content.npcs.values()
+                if npc.district == district and npc.black_market_contact
+            ),
             None,
         )
         embed = discord.Embed(title=f"{district_name} -- district state")
         embed.add_field(
-            name="Black Market Contact", value=f"**{fence.name}** (`{fence.id}`)" if fence else "None"
+            name="Black Market Contact",
+            value=f"**{fence.name}** (`{fence.id}`)" if fence else "None",
         )
         embed.add_field(
             name="Crisis level", value=f"{row.crisis_level} ({row.crisis_kind or 'calm'})"
@@ -190,15 +243,16 @@ class StaffCog(commands.Cog):
             row.peacekeeper_pressure = min(
                 1.0, row.peacekeeper_pressure + constants.CRACKDOWN_PRESSURE_DELTA
             )
+            district_name = self.bot.content.district(district).name  # type: ignore[attr-defined]
             await log_staff_action(
                 session,
                 bot=self.bot,
                 staff_discord_id=interaction.user.id,
                 action="crackdown",
                 target=str(district),
+                target_label=district_name,
                 payload={"duration_ticks": duration, "until_tick": row.crackdown_until_tick},
             )
-        district_name = self.bot.content.district(district).name  # type: ignore[attr-defined]
         await interaction.response.send_message(
             f"Peacekeepers crack down on **{district_name}** for {duration} ticks.",
             ephemeral=True,
@@ -223,6 +277,7 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="ban",
                 target=str(user.id),
+                target_label=user.mention,
             )
         await interaction.response.send_message(f"Banned {user.mention}.", ephemeral=True)
 
@@ -250,6 +305,7 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="character_limit",
                 target=str(user.id),
+                target_label=user.mention,
                 payload={"limit": limit},
             )
         if limit is None:
@@ -261,6 +317,64 @@ class StaffCog(commands.Cog):
         else:
             await interaction.response.send_message(
                 f"Set {user.mention}'s character limit to {limit}.", ephemeral=True
+            )
+
+    @capitol_group.command(
+        name="authorize", description="Let a specific user create a Capitol character"
+    )
+    @app_commands.describe(user="User to authorize")
+    @app_commands.check(_is_staff)
+    async def capitol_authorize(
+        self, interaction: discord.Interaction, user: discord.Member
+    ) -> None:
+        async with self.bot.db() as session:
+            row = await characters_svc.get_or_create_user(session, user.id)
+            already = characters_svc.is_capitol_authorized(row)
+            row.capitol_authorized_at = discord.utils.utcnow()
+            await log_staff_action(
+                session,
+                bot=self.bot,
+                staff_discord_id=interaction.user.id,
+                action="capitol_authorize",
+                target=str(user.id),
+                target_label=user.mention,
+            )
+        if already:
+            await interaction.response.send_message(
+                f"{user.mention} is already authorized to create a Capitol character.",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                f"{user.mention} can now create a Capitol character with `/character create`.",
+                ephemeral=True,
+            )
+
+    @capitol_group.command(
+        name="revoke", description="Revoke a user's permission to create a Capitol character"
+    )
+    @app_commands.describe(user="User to revoke")
+    @app_commands.check(_is_staff)
+    async def capitol_revoke(self, interaction: discord.Interaction, user: discord.Member) -> None:
+        async with self.bot.db() as session:
+            row = await characters_svc.get_or_create_user(session, user.id)
+            was_authorized = characters_svc.is_capitol_authorized(row)
+            row.capitol_authorized_at = None
+            await log_staff_action(
+                session,
+                bot=self.bot,
+                staff_discord_id=interaction.user.id,
+                action="capitol_revoke",
+                target=str(user.id),
+                target_label=user.mention,
+            )
+        if was_authorized:
+            await interaction.response.send_message(
+                f"{user.mention} can no longer create a Capitol character.", ephemeral=True
+            )
+        else:
+            await interaction.response.send_message(
+                f"{user.mention} wasn't authorized to create a Capitol character.", ephemeral=True
             )
 
     @group.command(name="kill", description="Kill a character")
@@ -286,6 +400,7 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="kill",
                 target=str(row.id),
+                target_label=f"**{character}**",
                 payload={"reason": reason},
             )
         await interaction.response.send_message(f"**{character}** has died.", ephemeral=True)
@@ -331,7 +446,13 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="jail",
                 target=str(row.id),
-                payload={"ticks": ticks, "applied_ticks": applied, "reason": reason},
+                target_label=f"**{character}**",
+                payload={
+                    "ticks": ticks,
+                    "applied_ticks": applied,
+                    "jailed_until_tick": until_tick,
+                    "reason": reason,
+                },
             )
         await interaction.response.send_message(
             f"**{character}** has been jailed for {applied} ticks (until tick {until_tick}).",
@@ -356,6 +477,7 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="note",
                 target=str(row.id),
+                target_label=f"**{character}**",
                 payload={"text": text},
             )
         await interaction.response.send_message("Note logged.", ephemeral=True)
@@ -391,7 +513,8 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="delete_pending",
                 target=str(char_id),
-                payload={"name": char_name, "reason": reason},
+                target_label=f"**{char_name}**",
+                payload={"reason": reason},
             )
         await interaction.response.send_message(
             f"Deleted pending application **{char_name}**.", ephemeral=True
@@ -429,6 +552,7 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="scene_lock",
                 target=str(thread.id),
+                target_label=thread.mention,
             )
         await interaction.response.send_message("Scene locked.", ephemeral=True)
         await thread.edit(locked=True, reason=f"Locked by {interaction.user}")
@@ -452,6 +576,7 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="scene_archive",
                 target=str(thread.id),
+                target_label=thread.mention,
             )
         # Reply before archiving: an interaction response into an
         # already-archived thread is refused with 403 "Thread is archived".
@@ -525,6 +650,7 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="give_money",
                 target=str(row.id),
+                target_label=f"**{character}**",
                 payload={"amount": amount},
             )
             new_balance = row.money
@@ -571,6 +697,7 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="give_item",
                 target=str(row.id),
+                target_label=f"**{character}**",
                 payload={"good": good, "qty": qty},
             )
         await interaction.response.send_message(
@@ -624,6 +751,7 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="give_position",
                 target=str(row.id),
+                target_label=f"**{character}**",
                 payload={"position": position.value, "grant": grant},
             )
             current = row.positions
@@ -678,6 +806,7 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="give_job",
                 target=str(row.id),
+                target_label=f"**{character}**",
                 payload={
                     "job_title": job_title,
                     "shift_phase": shift_phase.value,
@@ -731,6 +860,7 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="give_mastery",
                 target=str(row.id),
+                target_label=f"**{character}**",
                 payload={"shifts_completed": new_shifts, "level": new_level.value},
             )
         await interaction.response.send_message(
@@ -762,6 +892,7 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="housing_set_price",
                 target=str(property_id),
+                target_label=f"Property #{property_id}",
                 payload={"price": price},
             )
         if price is None:
@@ -796,12 +927,262 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="engagement_set_timeout",
                 target="engagement_settings",
+                target_label="Engagement Settings",
                 payload={"minutes": minutes},
             )
         await interaction.response.send_message(
             f"Engagements now auto-close after **{minutes}** minute(s) of no player message.",
             ephemeral=True,
         )
+
+    @exhaustion_group.command(
+        name="set-duration",
+        description="Set how long a character stays passed out from exhaustion",
+    )
+    @app_commands.describe(ticks="Ticks a character stays passed out once fatigue bottoms out")
+    @app_commands.check(_is_staff)
+    async def exhaustion_set_duration(self, interaction: discord.Interaction, ticks: int) -> None:
+        if ticks < 1:
+            await interaction.response.send_message("Ticks must be at least 1.", ephemeral=True)
+            return
+        async with self.bot.db() as session:  # type: ignore[attr-defined]
+            settings_row = await session.get(ExhaustionSettings, 1)
+            if settings_row is None:
+                settings_row = ExhaustionSettings(id=1, passed_out_ticks=ticks)
+                session.add(settings_row)
+            else:
+                settings_row.passed_out_ticks = ticks
+            await log_staff_action(
+                session,
+                bot=self.bot,
+                staff_discord_id=interaction.user.id,
+                action="exhaustion_set_duration",
+                target="exhaustion_settings",
+                target_label="Exhaustion Settings",
+                payload={"ticks": ticks},
+            )
+        await interaction.response.send_message(
+            f"Characters now stay passed out from exhaustion for **{ticks}** tick(s).",
+            ephemeral=True,
+        )
+
+    # -------------------------------------------------------------- dialogue
+
+    async def _set_dialogue_enabled(
+        self, interaction: discord.Interaction, *, enabled: bool
+    ) -> None:
+        async with self.bot.db() as session:  # type: ignore[attr-defined]
+            settings_row = await session.get(DialogueSettings, 1)
+            if settings_row is None:
+                settings_row = DialogueSettings(id=1, enabled=enabled)
+                session.add(settings_row)
+            else:
+                settings_row.enabled = enabled
+            await log_staff_action(
+                session,
+                bot=self.bot,
+                staff_discord_id=interaction.user.id,
+                action="dialogue_set_enabled",
+                target="dialogue_settings",
+                target_label="Dialogue Settings",
+                payload={"enabled": enabled},
+            )
+        if enabled:
+            message = (
+                "NPC dialogue re-enabled -- `/talk` and ambient chatter reply again, "
+                "following `DIALOGUE_PROVIDER` / each NPC's own override as usual."
+            )
+        else:
+            message = (
+                "NPC dialogue **disabled**. NPCs stay silent -- `/talk` and ambient chatter "
+                "produce no reply at all (not even a canned template line), overriding "
+                "`DIALOGUE_PROVIDER` and any individual NPC's LLM override."
+            )
+        await interaction.response.send_message(message, ephemeral=True)
+
+    @dialogue_group.command(
+        name="disable",
+        description="Silence every NPC reply (not even canned templates), guild-wide",
+    )
+    @app_commands.check(_is_staff)
+    async def dialogue_disable(self, interaction: discord.Interaction) -> None:
+        await self._set_dialogue_enabled(interaction, enabled=False)
+
+    @dialogue_group.command(name="enable", description="Undo /staff dialogue disable")
+    @app_commands.check(_is_staff)
+    async def dialogue_enable(self, interaction: discord.Interaction) -> None:
+        await self._set_dialogue_enabled(interaction, enabled=True)
+
+    # --------------------------------------------------------------- channel
+
+    @channel_group.command(name="unlock", description="Let a role see a channel or forum")
+    @app_commands.describe(
+        channel="The channel, forum, or category to unlock",
+        role="The role to grant view access to",
+    )
+    @app_commands.check(_is_staff)
+    async def channel_unlock(
+        self,
+        interaction: discord.Interaction,
+        channel: discord.abc.GuildChannel | discord.Thread,
+        role: discord.Role,
+    ) -> None:
+        """View-only: a role is never granted posting access this way --
+        only a specific approved member is, automatically, to their own
+        character's district forum (`characters.py::_handle_approve`)."""
+        target = channel.parent if isinstance(channel, discord.Thread) else channel
+        if target is None:
+            await interaction.response.send_message(
+                "Couldn't find that thread's parent channel.", ephemeral=True
+            )
+            return
+        overwrite = target.overwrites_for(role)
+        overwrite.view_channel = True
+        await target.set_permissions(
+            role,
+            overwrite=overwrite,
+            reason=f"Unlocked by {interaction.user} ({interaction.user.id})",
+        )
+        async with self.bot.db() as session:  # type: ignore[attr-defined]
+            await log_staff_action(
+                session,
+                bot=self.bot,
+                staff_discord_id=interaction.user.id,
+                action="channel_unlock",
+                target=str(target.id),
+                target_label=target.mention,
+                payload={"role_id": role.id},
+            )
+        await interaction.response.send_message(
+            f"{role.mention} can now see {target.mention}.", ephemeral=True
+        )
+
+    @channel_group.command(name="lock", description="Hide a channel or forum from a role again")
+    @app_commands.describe(
+        channel="The channel, forum, or category to lock",
+        role="The role to revoke view access from",
+    )
+    @app_commands.check(_is_staff)
+    async def channel_lock(
+        self,
+        interaction: discord.Interaction,
+        channel: discord.abc.GuildChannel | discord.Thread,
+        role: discord.Role,
+    ) -> None:
+        target = channel.parent if isinstance(channel, discord.Thread) else channel
+        if target is None:
+            await interaction.response.send_message(
+                "Couldn't find that thread's parent channel.", ephemeral=True
+            )
+            return
+        overwrite = target.overwrites_for(role)
+        overwrite.view_channel = False
+        overwrite.send_messages = None
+        overwrite.send_messages_in_threads = None
+        await target.set_permissions(
+            role,
+            overwrite=overwrite,
+            reason=f"Locked by {interaction.user} ({interaction.user.id})",
+        )
+        async with self.bot.db() as session:  # type: ignore[attr-defined]
+            await log_staff_action(
+                session,
+                bot=self.bot,
+                staff_discord_id=interaction.user.id,
+                action="channel_lock",
+                target=str(target.id),
+                target_label=target.mention,
+                payload={"role_id": role.id},
+            )
+        await interaction.response.send_message(
+            f"{role.mention} can no longer see {target.mention}.", ephemeral=True
+        )
+
+    @channel_group.command(
+        name="unlock-all",
+        description="Let a role see every registered roleplay channel at once",
+    )
+    @app_commands.describe(
+        role="The role to grant view access to (defaults to the configured roleplay role)"
+    )
+    @app_commands.check(_is_staff)
+    async def channel_unlock_all(
+        self, interaction: discord.Interaction, role: discord.Role | None = None
+    ) -> None:
+        """One-shot version of `channel_unlock`, applied to every channel
+        `scripts/setup_guild.py` registered as community-viewable --
+        `ChannelKind.FORUM` (one per district) and `ChannelKind.OOC` --
+        never `APPROVAL`/`LOG`/`BOARD` (a `Board` thread inherits its
+        parent forum's permissions, same reasoning `channel_unlock`'s own
+        thread-to-parent resolution relies on, so it needs no entry of its
+        own here). Meant to be run once, right after setup, to open the
+        whole server to the "Roleplay" role in a single command instead of
+        unlocking each district's forum by hand. View-only, like `channel_
+        unlock` -- posting access is granted per-member, automatically, on
+        character approval (`characters.py::_handle_approve`)."""
+        guild = interaction.guild
+        if guild is None:
+            await interaction.response.send_message(t("staff_only"), ephemeral=True)
+            return
+        resolved_role = role
+        if resolved_role is None:
+            roleplay_role_id = self.bot.settings.roleplay_role_id  # type: ignore[attr-defined]
+            if not roleplay_role_id:
+                await interaction.response.send_message(
+                    "No role given and ROLEPLAY_ROLE_ID isn't set in .env -- pass `role:` "
+                    "explicitly.",
+                    ephemeral=True,
+                )
+                return
+            resolved_role = guild.get_role(roleplay_role_id)
+            if resolved_role is None:
+                await interaction.response.send_message(
+                    "ROLEPLAY_ROLE_ID is set but no role with that id exists in this guild.",
+                    ephemeral=True,
+                )
+                return
+
+        await interaction.response.defer(ephemeral=True)
+        unlocked: list[int] = []
+        missing: list[int] = []
+        async with self.bot.db() as session:  # type: ignore[attr-defined]
+            rows = (
+                await session.execute(
+                    select(DiscordChannel).where(
+                        DiscordChannel.kind.in_([ChannelKind.FORUM.value, ChannelKind.OOC.value])
+                    )
+                )
+            ).scalars()
+            for row in rows:
+                target = guild.get_channel(row.channel_id)
+                if target is None:
+                    missing.append(row.channel_id)
+                    continue
+                overwrite = target.overwrites_for(resolved_role)
+                overwrite.view_channel = True
+                await target.set_permissions(
+                    resolved_role,
+                    overwrite=overwrite,
+                    reason=f"Global unlock by {interaction.user} ({interaction.user.id})",
+                )
+                unlocked.append(target.id)
+            await log_staff_action(
+                session,
+                bot=self.bot,
+                staff_discord_id=interaction.user.id,
+                action="channel_unlock_all",
+                target=str(resolved_role.id),
+                target_label=resolved_role.mention,
+                payload={"unlocked_channel_ids": unlocked, "missing_channel_ids": missing},
+            )
+
+        summary = f"{resolved_role.mention} can now see {len(unlocked)} channel(s)."
+        if missing:
+            summary += (
+                f" {len(missing)} registered channel(s) no longer exist in this guild and "
+                "were skipped."
+            )
+        await interaction.followup.send(summary, ephemeral=True)
 
     # ------------------------------------------------------------------ npc
 
@@ -842,6 +1223,7 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="npc_rename",
                 target=row.id,
+                target_label=f"**{old_name}**",
                 payload={"old_name": old_name, "new_name": new_name},
             )
         await interaction.response.send_message(
@@ -873,6 +1255,7 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="npc_set_background",
                 target=row.id,
+                target_label=f"**{name}**",
                 payload={"backstory": backstory},
             )
         await interaction.response.send_message(
@@ -904,6 +1287,7 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="npc_set_appearance",
                 target=row.id,
+                target_label=f"**{name}**",
                 payload={"appearance": appearance},
             )
         await interaction.response.send_message(
@@ -932,6 +1316,7 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="npc_set_traits",
                 target=row.id,
+                target_label=f"**{name}**",
                 payload={"traits": trait_list},
             )
         await interaction.response.send_message(
@@ -958,6 +1343,7 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="npc_set_speech",
                 target=row.id,
+                target_label=f"**{name}**",
                 payload={"tone": tone},
             )
         await interaction.response.send_message(
@@ -1046,6 +1432,7 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="npc_add",
                 target=npc_id,
+                target_label=f"**{name}**",
                 payload={"name": name, "district": district, "home_location": home_location},
             )
         await interaction.response.send_message(
@@ -1125,6 +1512,7 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="lore_history_add",
                 target=str(entry_id),
+                target_label=f"History Entry #{entry_id}",
                 payload={"keywords": parsed_keywords, "text": text},
             )
         await interaction.response.send_message(
@@ -1150,6 +1538,7 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="lore_history_remove",
                 target=str(entry_id),
+                target_label=f"History Entry #{entry_id}",
                 payload={"keywords": entry.keywords, "text": entry.text},
             )
         await interaction.response.send_message(
@@ -1193,6 +1582,7 @@ class StaffCog(commands.Cog):
                 staff_discord_id=interaction.user.id,
                 action="lore_au_set",
                 target="world_lore_settings",
+                target_label="World Lore",
                 payload={"text": text},
             )
         await interaction.response.send_message("Alternate Universe notes updated.", ephemeral=True)
@@ -1207,7 +1597,9 @@ class StaffCog(commands.Cog):
             notes[:1900] or "No Alternate Universe notes set.", ephemeral=True
         )
 
-    @music_group.command(name="upload", description="Upload an ambient music track for the Activity")
+    @music_group.command(
+        name="upload", description="Upload an ambient music track for the Activity"
+    )
     @app_commands.describe(
         attachment="Audio file (mp3, ogg, wav, m4a, flac, webm)",
         title="Display title for the track",
@@ -1238,9 +1630,22 @@ class StaffCog(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         file_bytes = await attachment.read()
         settings_dir = getattr(self.bot.settings, "static_uploads_dir", None)
-        uploads_root = Path(settings_dir) if settings_dir else (Path(__file__).parents[4] / "packages" / "panem_api" / "src" / "panem_api" / "static")
+        uploads_root = (
+            Path(settings_dir)
+            if settings_dir
+            else (
+                Path(__file__).parents[4]
+                / "packages"
+                / "panem_api"
+                / "src"
+                / "panem_api"
+                / "static"
+            )
+        )
         try:
-            rel_path = ambient_svc.save_ambient_audio_bytes(file_bytes, attachment.filename, uploads_root)
+            rel_path = ambient_svc.save_ambient_audio_bytes(
+                file_bytes, attachment.filename, uploads_root
+            )
             async with self.bot.db() as session:
                 track = await ambient_svc.create_ambient_track(
                     session,
@@ -1258,6 +1663,7 @@ class StaffCog(commands.Cog):
                     staff_discord_id=interaction.user.id,
                     action="music_upload",
                     target=str(track.id),
+                    target_label=f"**{title}**",
                     payload={"title": title, "scope": scope.value, "file_path": rel_path},
                 )
         except Exception as exc:
@@ -1275,20 +1681,24 @@ class StaffCog(commands.Cog):
         async with self.bot.db() as session:
             tracks = await ambient_svc.list_ambient_tracks(session)
         if not tracks:
-            await interaction.response.send_message("No ambient tracks uploaded yet.", ephemeral=True)
+            await interaction.response.send_message(
+                "No ambient tracks uploaded yet.", ephemeral=True
+            )
             return
         lines = []
-        for t in tracks:
+        for track in tracks:
             target_str = ""
-            if t.scope == "location":
-                target_str = f" [Location: {t.location_id}]"
-            elif t.scope == "district":
-                target_str = f" [District: {t.district_id}]"
-            elif t.scope == "channel":
-                target_str = f" [Channel: {t.channel_id}]"
-            lines.append(f"**#{t.id}** -- **{t.title}** (`{t.scope}`{target_str})")
+            if track.scope == "location":
+                target_str = f" [Location: {track.location_id}]"
+            elif track.scope == "district":
+                target_str = f" [District: {track.district_id}]"
+            elif track.scope == "channel":
+                target_str = f" [Channel: {track.channel_id}]"
+            lines.append(f"**#{track.id}** -- **{track.title}** (`{track.scope}`{target_str})")
 
-        embed = discord.Embed(title="Activity Ambient Music Tracks", description="\n".join(lines[:20]))
+        embed = discord.Embed(
+            title="Activity Ambient Music Tracks", description="\n".join(lines[:20])
+        )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @music_group.command(name="delete", description="Delete an ambient music track by ID")
@@ -1309,7 +1719,236 @@ class StaffCog(commands.Cog):
             except ServiceError as exc:
                 await interaction.response.send_message(f"Error: {exc}", ephemeral=True)
                 return
-        await interaction.response.send_message(f"Deleted ambient track #{track_id}.", ephemeral=True)
+        await interaction.response.send_message(
+            f"Deleted ambient track #{track_id}.", ephemeral=True
+        )
+
+    # --------------------------------------------------------- global events
+
+    @event_group.command(name="create", description="Schedule a hobby-themed global event")
+    @app_commands.describe(
+        hobby="Which hobby it's themed around",
+        name="Display name",
+        description="Flavor text",
+        starts_in_ticks="How many ticks from now it starts",
+        duration_ticks=f"How long it runs (default {constants.GLOBAL_EVENT_DEFAULT_DURATION_TICKS})",
+        district="Leave unset for a world-wide event",
+    )
+    @app_commands.autocomplete(hobby=autocomplete.any_hobby)
+    @app_commands.autocomplete(district=autocomplete.districts)
+    @app_commands.check(_is_staff)
+    async def event_create(
+        self,
+        interaction: discord.Interaction,
+        hobby: str,
+        name: str,
+        description: str,
+        starts_in_ticks: int = 0,
+        duration_ticks: int | None = None,
+        district: int | None = None,
+    ) -> None:
+        async with self.bot.db() as session:
+            clock = await session.get(WorldClock, 1)
+            current_tick = clock.tick if clock is not None else 0
+            starts_tick = current_tick + max(starts_in_ticks, 0)
+            ends_tick = starts_tick + (
+                duration_ticks
+                if duration_ticks is not None
+                else constants.GLOBAL_EVENT_DEFAULT_DURATION_TICKS
+            )
+            try:
+                event = await global_events_svc.create_event(
+                    session,
+                    hobby_id=hobby,
+                    name=name,
+                    description=description,
+                    district_id=district,
+                    starts_tick=starts_tick,
+                    ends_tick=ends_tick,
+                    content=self.bot.content,  # type: ignore[attr-defined]
+                )
+                await session.flush()
+                await bulletin_svc.record_system_entry(
+                    session,
+                    source_kind=BulletinSourceKind.GLOBAL_EVENT,
+                    source_id=event.id,
+                    tag="Admin hosted",
+                    title=f"{name} scheduled",
+                    body=description,
+                    district_id=district,
+                    posted_tick=current_tick,
+                    event_tick=starts_tick,
+                )
+                await log_staff_action(
+                    session,
+                    bot=self.bot,
+                    staff_discord_id=interaction.user.id,
+                    action="event_create",
+                    target=str(event.id),
+                    target_label=f"**{name}**",
+                    payload={"hobby": hobby, "name": name},
+                )
+            except ServiceError as exc:
+                await interaction.response.send_message(
+                    t(exc.reason_key, **exc.fmt), ephemeral=True
+                )
+                return
+        await interaction.response.send_message(t("global_event_created", name=name, hobby=hobby))
+
+    @event_group.command(name="conclude", description="End a global event now and pay out rewards")
+    @app_commands.describe(event="Which event")
+    @app_commands.autocomplete(event=autocomplete.any_global_event)
+    @app_commands.check(_is_staff)
+    async def event_conclude(self, interaction: discord.Interaction, event: int) -> None:
+        async with self.bot.db() as session:
+            global_event = await session.get(GlobalEvent, event)
+            if global_event is None:
+                await interaction.response.send_message(t("global_event_not_found"), ephemeral=True)
+                return
+            if global_event.status != GlobalEventStatus.ACTIVE.value:
+                await interaction.response.send_message(
+                    t("global_event_not_active"), ephemeral=True
+                )
+                return
+            clock = await session.get(WorldClock, 1)
+            current_tick = clock.tick if clock is not None else 0
+            result = await global_events_svc.conclude_event(session, event=global_event)
+            if result.winner_character_id is None:
+                text = t("global_event_no_entries", name=global_event.name)
+            else:
+                winner = await session.get(Character, result.winner_character_id)
+                winner_name = (
+                    winner.name if winner is not None else f"#{result.winner_character_id}"
+                )
+                text = t("global_event_concluded", name=global_event.name, winner=winner_name)
+            await bulletin_svc.record_system_entry(
+                session,
+                source_kind=BulletinSourceKind.GLOBAL_EVENT,
+                source_id=global_event.id,
+                tag="Admin hosted",
+                title=f"{global_event.name} has concluded",
+                district_id=global_event.district_id,
+                posted_tick=current_tick,
+            )
+            await log_staff_action(
+                session,
+                bot=self.bot,
+                staff_discord_id=interaction.user.id,
+                action="event_conclude",
+                target=str(event),
+                target_label=f"**{global_event.name}**",
+                payload={"winner_character_id": result.winner_character_id},
+            )
+        await interaction.response.send_message(text)
+
+    @event_group.command(
+        name="cancel", description="Cancel a global event with no rewards paid out"
+    )
+    @app_commands.describe(event="Which event")
+    @app_commands.autocomplete(event=autocomplete.any_global_event)
+    @app_commands.check(_is_staff)
+    async def event_cancel(self, interaction: discord.Interaction, event: int) -> None:
+        async with self.bot.db() as session:
+            global_event = await session.get(GlobalEvent, event)
+            if global_event is None:
+                await interaction.response.send_message(t("global_event_not_found"), ephemeral=True)
+                return
+            try:
+                await global_events_svc.cancel_event(session, event=global_event)
+            except ServiceError as exc:
+                await interaction.response.send_message(
+                    t(exc.reason_key, **exc.fmt), ephemeral=True
+                )
+                return
+            name = global_event.name
+            await log_staff_action(
+                session,
+                bot=self.bot,
+                staff_discord_id=interaction.user.id,
+                action="event_cancel",
+                target=str(event),
+                target_label=f"**{name}**",
+                payload={},
+            )
+        await interaction.response.send_message(t("global_event_cancelled", name=name))
+
+    @feature_group.command(
+        name="set", description="Set a tab/command/system's access level for players"
+    )
+    @app_commands.describe(
+        key=(
+            "Which tab/command/system -- e.g. npc_interaction, tab:map, "
+            "or any other tab:<name>/command:<name> key"
+        ),
+        mode="Who can still use/see it",
+    )
+    @app_commands.choices(mode=_FEATURE_STATE_CHOICES)
+    @app_commands.check(_is_staff)
+    async def feature_set(
+        self,
+        interaction: discord.Interaction,
+        key: str,
+        mode: app_commands.Choice[str],
+    ) -> None:
+        clean_key = key.strip()
+        if not clean_key:
+            await interaction.response.send_message("Enter a flag key.", ephemeral=True)
+            return
+        state = feature_flags_svc.FlagState(mode.value)
+        async with self.bot.db() as session:  # type: ignore[attr-defined]
+            await feature_flags_svc.set_state(
+                session, clean_key, state, updated_by_discord_id=interaction.user.id
+            )
+            await log_staff_action(
+                session,
+                bot=self.bot,
+                staff_discord_id=interaction.user.id,
+                action="feature_set",
+                target=clean_key,
+                payload={"state": state.value},
+            )
+        await interaction.response.send_message(
+            f"`{clean_key}` is now **{mode.name}**.", ephemeral=True
+        )
+
+    @feature_set.autocomplete("key")
+    async def feature_set_key_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        current_lower = current.lower()
+        matches = [
+            k
+            for k, desc in feature_flags_svc.KNOWN_FLAGS.items()
+            if current_lower in k.lower() or current_lower in desc.lower()
+        ]
+        return [
+            app_commands.Choice(name=f"{k} -- {feature_flags_svc.KNOWN_FLAGS[k]}"[:100], value=k)
+            for k in matches[:25]
+        ]
+
+    @feature_group.command(
+        name="list", description="Show every known tab/command flag and its current state"
+    )
+    @app_commands.check(_is_staff)
+    async def feature_list(self, interaction: discord.Interaction) -> None:
+        async with self.bot.db() as session:  # type: ignore[attr-defined]
+            overrides = await feature_flags_svc.list_states(session)
+        lines = [
+            f"`{key}` -- **{overrides.get(key, feature_flags_svc.FlagState.ENABLED).value}** ({description})"
+            for key, description in feature_flags_svc.KNOWN_FLAGS.items()
+        ]
+        # A key that's been set but isn't one of the known tabs/systems
+        # above (e.g. a free-typed command: key) still shows up here
+        # rather than silently disappearing from the list.
+        lines += [
+            f"`{key}` -- **{state.value}**"
+            for key, state in overrides.items()
+            if key not in feature_flags_svc.KNOWN_FLAGS
+        ]
+        text = "\n".join(lines) or "No flags defined."
+        if len(text) > 1900:
+            text = text[:1900] + "\n… (truncated)"
+        await interaction.response.send_message(text, ephemeral=True)
 
 
 async def setup(bot: commands.Bot) -> None:

@@ -18,17 +18,16 @@ from collections.abc import Awaitable, Callable
 import discord
 from discord import app_commands
 from discord.ext import commands
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from panem_bot import autocomplete, utils
-from panem_bot.services import characters as characters_svc
 from panem_bot.services import shifts as shifts_svc
 from panem_bot.strings import t
 from panem_shared import constants, job_levels, redis_keys
 from panem_shared.db.models import Character, Shift, WorldClock
 from panem_shared.enums import Position
 from panem_shared.errors import NotAllowed
+from panem_shared.exhaustion import check_not_passed_out
 from panem_shared.jail import check_not_jailed
 from panem_shared.logging import get_logger
 
@@ -169,7 +168,9 @@ class JobsCog(commands.Cog):
     @app_commands.autocomplete(character=autocomplete.own_approved)
     async def work(self, interaction: discord.Interaction, character: str) -> None:
         async with self.bot.db() as session:  # type: ignore[attr-defined]
-            char = await utils.get_character_case_insensitive(session, interaction.user.id, character)
+            char = await utils.get_character_case_insensitive(
+                session, interaction.user.id, character
+            )
             if char is None:
                 await interaction.response.send_message(t("character_not_found"), ephemeral=True)
                 return
@@ -179,7 +180,9 @@ class JobsCog(commands.Cog):
                 )
                 return
             try:
-                check_not_jailed(char, await self._current_tick(session), "work_jailed")
+                current_tick = await self._current_tick(session)
+                check_not_jailed(char, current_tick, "work_jailed")
+                check_not_passed_out(char, current_tick, "work_passed_out")
             except NotAllowed as exc:
                 await interaction.response.send_message(
                     t(exc.reason_key, **exc.fmt), ephemeral=True

@@ -9,16 +9,13 @@ import pytest
 from panem_bot import narrator
 from panem_shared.db.models import Character, DiscordChannel, Scene, User
 from panem_shared.enums import ChannelKind, CharacterStatus, SceneKind, SceneStatus
-from panem_shared.events import Bulletin, CharacterArrived, CharacterDied, NarrationLine
+from panem_shared.events import Bulletin, CharacterDied, NarrationLine, VitalsLow
 
 
 class FakeSettings:
     def __init__(self) -> None:
         self.discord_guild_id = 999
         self.log_channel_id = 555
-
-    def role_id_override_for_district(self, district_id: int) -> int:
-        return 0  # no override configured -- resolve by role name instead
 
 
 class FakeDistrict:
@@ -192,12 +189,6 @@ class TestHandleBulletin:
         bot.outbound.enqueue.assert_not_called()
 
 
-def _make_role(name: str) -> MagicMock:
-    role = MagicMock()
-    role.name = name
-    return role
-
-
 def _make_guild(roles: list[MagicMock], member: MagicMock | None) -> MagicMock:
     guild = MagicMock()
     guild.roles = roles
@@ -205,80 +196,6 @@ def _make_guild(roles: list[MagicMock], member: MagicMock | None) -> MagicMock:
     guild.get_member = MagicMock(return_value=member)
     guild.fetch_member = AsyncMock(return_value=member)
     return guild
-
-
-class TestHandleCharacterArrived:
-    async def _seed_character(self, db_session, *, home_district_id: int) -> None:
-        user = User(discord_id=42)
-        db_session.add(user)
-        await db_session.flush()
-        db_session.add(
-            Character(
-                id=1,
-                user_id=user.id,
-                district_id=home_district_id,
-                current_district_id=home_district_id,
-                name="Traveler",
-                age=20,
-                status=CharacterStatus.APPROVED.value,
-            )
-        )
-        await db_session.flush()
-
-    async def test_no_op_when_guild_not_found(self, bot: FakeBot):
-        bot.get_guild = MagicMock(return_value=None)
-        event = CharacterArrived(tick=1, character_id=1, district_id=2, origin_district_id=1)
-        await narrator._handle_character_arrived(bot, event)  # no raise
-
-    async def test_no_op_when_character_not_found(self, bot: FakeBot):
-        bot.get_guild = MagicMock(return_value=_make_guild([], None))
-        event = CharacterArrived(tick=1, character_id=999, district_id=2, origin_district_id=1)
-        await narrator._handle_character_arrived(bot, event)  # no raise
-
-    async def test_grants_destination_and_revokes_origin_when_neither_is_home(
-        self, db_session, bot: FakeBot
-    ):
-        await self._seed_character(db_session, home_district_id=1)
-        role_a = _make_role("District 2")
-        role_b = _make_role("District 3")
-        member = MagicMock()
-        member.roles = [role_a]
-        member.add_roles = AsyncMock()
-        member.remove_roles = AsyncMock()
-        bot.get_guild = MagicMock(return_value=_make_guild([role_a, role_b], member))
-
-        event = CharacterArrived(tick=1, character_id=1, district_id=3, origin_district_id=2)
-        await narrator._handle_character_arrived(bot, event)
-
-        member.remove_roles.assert_awaited_once_with(role_a, reason="Panem travel: departed")
-        member.add_roles.assert_awaited_once_with(role_b, reason="Panem travel: visiting")
-
-    async def test_never_grants_or_revokes_the_home_district_role(self, db_session, bot: FakeBot):
-        await self._seed_character(db_session, home_district_id=1)
-        role_home = _make_role("District 1")
-        member = MagicMock()
-        member.roles = [role_home]
-        member.add_roles = AsyncMock()
-        member.remove_roles = AsyncMock()
-        bot.get_guild = MagicMock(return_value=_make_guild([role_home], member))
-
-        # Returning home: origin_district_id=2 (visitor role dropped),
-        # district_id=1 is home (never granted -- already held via onboarding).
-        event = CharacterArrived(tick=1, character_id=1, district_id=1, origin_district_id=2)
-        await narrator._handle_character_arrived(bot, event)
-
-        member.add_roles.assert_not_called()
-
-    async def test_role_swap_failure_is_caught_and_logged(self, db_session, bot: FakeBot):
-        await self._seed_character(db_session, home_district_id=1)
-        role_a = _make_role("District 2")
-        member = MagicMock()
-        member.roles = [role_a]
-        member.remove_roles = AsyncMock(side_effect=discord.HTTPException(MagicMock(), "nope"))
-        bot.get_guild = MagicMock(return_value=_make_guild([role_a], member))
-
-        event = CharacterArrived(tick=1, character_id=1, district_id=3, origin_district_id=2)
-        await narrator._handle_character_arrived(bot, event)  # no raise
 
 
 class TestHandleCharacterDied:
@@ -336,6 +253,71 @@ class TestHandleCharacterDied:
         await narrator._handle_character_died(bot, event)  # no raise
 
 
+class TestSendVitalsLowDm:
+    """`send_vitals_low_dm` -- shared by `_handle_vitals_low` (events
+    `panem_sim.systems.needs` publishes) and `panem_bot.cogs.proxy`'s own
+    fatigue-crossing call -- same no-guild/no-character/forbidden-DM
+    posture as `_handle_character_died` above, since it's built from the
+    exact same lookup."""
+
+    async def _seed_character(self, db_session, *, name: str = "Traveler") -> None:
+        user = User(discord_id=42)
+        db_session.add(user)
+        await db_session.flush()
+        db_session.add(
+            Character(
+                id=1,
+                user_id=user.id,
+                district_id=1,
+                current_district_id=1,
+                name=name,
+                age=20,
+                status=CharacterStatus.APPROVED.value,
+            )
+        )
+        await db_session.flush()
+
+    async def test_no_op_when_guild_not_found(self, bot: FakeBot):
+        bot.get_guild = MagicMock(return_value=None)
+        await narrator.send_vitals_low_dm(
+            bot, character_id=1, vital="hunger", severity="warn", percent_remaining=20.0
+        )  # no raise
+
+    async def test_no_op_when_character_not_found(self, bot: FakeBot):
+        bot.get_guild = MagicMock(return_value=_make_guild([], None))
+        await narrator.send_vitals_low_dm(
+            bot, character_id=999, vital="hunger", severity="warn", percent_remaining=20.0
+        )  # no raise
+
+    async def test_dms_the_owner_with_the_vital_and_advice(self, db_session, bot: FakeBot):
+        await self._seed_character(db_session)
+        member = MagicMock()
+        member.send = AsyncMock()
+        bot.get_guild = MagicMock(return_value=_make_guild([], member))
+
+        await narrator.send_vitals_low_dm(
+            bot, character_id=1, vital="hunger", severity="danger", percent_remaining=7.0
+        )
+
+        member.send.assert_awaited_once()
+        message = member.send.await_args.args[0]
+        assert "Traveler" in message
+        assert "hunger" in message
+        assert "critically low" in message
+        assert "7" in message
+        assert "/eat" in message
+
+    async def test_forbidden_dm_is_swallowed(self, db_session, bot: FakeBot):
+        await self._seed_character(db_session)
+        member = MagicMock()
+        member.send = AsyncMock(side_effect=discord.Forbidden(MagicMock(), "nope"))
+        bot.get_guild = MagicMock(return_value=_make_guild([], member))
+
+        await narrator.send_vitals_low_dm(
+            bot, character_id=1, vital="sanity", severity="warn", percent_remaining=20.0
+        )  # no raise
+
+
 class TestHandleSimAlert:
     async def test_posts_to_the_log_channel(self, bot: FakeBot):
         log_channel = AsyncMock(spec=discord.TextChannel)
@@ -344,7 +326,8 @@ class TestHandleSimAlert:
         await narrator._handle_sim_alert(bot, "Tick failed twice in a row, pausing: boom")
 
         log_channel.send.assert_awaited_once()
-        assert "boom" in log_channel.send.await_args.args[0]
+        embed = log_channel.send.await_args.kwargs["embed"]
+        assert "boom" in embed.description
 
     async def test_no_op_when_log_channel_not_configured(self, bot: FakeBot):
         bot.get_channel = MagicMock(return_value=None)
@@ -371,15 +354,6 @@ class TestDispatch:
         handle_narration.assert_awaited_once()
         handle_bulletin.assert_not_awaited()
 
-    async def test_routes_character_arrived_to_its_handler(self, bot: FakeBot, monkeypatch):
-        handle_arrived = AsyncMock()
-        monkeypatch.setattr(narrator, "_handle_character_arrived", handle_arrived)
-
-        event = CharacterArrived(tick=1, character_id=1, district_id=2, origin_district_id=1)
-        await narrator._dispatch(bot, event.model_dump_json())
-
-        handle_arrived.assert_awaited_once()
-
     async def test_routes_character_died_to_its_handler(self, bot: FakeBot, monkeypatch):
         handle_died = AsyncMock()
         monkeypatch.setattr(narrator, "_handle_character_died", handle_died)
@@ -388,6 +362,17 @@ class TestDispatch:
         await narrator._dispatch(bot, event.model_dump_json())
 
         handle_died.assert_awaited_once()
+
+    async def test_routes_vitals_low_to_its_handler(self, bot: FakeBot, monkeypatch):
+        handle_vitals_low = AsyncMock()
+        monkeypatch.setattr(narrator, "_handle_vitals_low", handle_vitals_low)
+
+        event = VitalsLow(
+            tick=1, character_id=1, vital="hunger", severity="warn", percent_remaining=20.0
+        )
+        await narrator._dispatch(bot, event.model_dump_json())
+
+        handle_vitals_low.assert_awaited_once()
 
     async def test_routes_bulletin_to_its_handler(self, bot: FakeBot, monkeypatch):
         handle_narration = AsyncMock()
@@ -479,4 +464,5 @@ class TestRun:
         await narrator.run(bot)
 
         log_channel.send.assert_awaited_once()
-        assert "boom" in log_channel.send.await_args.args[0]
+        embed = log_channel.send.await_args.kwargs["embed"]
+        assert "boom" in embed.description

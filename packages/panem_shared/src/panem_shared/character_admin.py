@@ -25,6 +25,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from panem_shared import characters as characters_svc
+from panem_shared import constants
 from panem_shared.db.models import ApartmentLease, Character, Property
 from panem_shared.enums import DayPhase, Gender, OwnerKind
 from panem_shared.errors import ValidationFailed
@@ -102,7 +103,11 @@ async def apply_character_edit(
     if "age" in changes:
         age = changes["age"]
         if isinstance(age, bool) or not isinstance(age, int):
-            raise ValidationFailed("invalid_age", min=0, max=0)
+            raise ValidationFailed(
+                "invalid_age",
+                min=constants.CHARACTER_AGE_MIN,
+                max=constants.CHARACTER_AGE_MAX,
+            )
         new["age"] = age
     if "gender" in changes:
         gender = changes["gender"]

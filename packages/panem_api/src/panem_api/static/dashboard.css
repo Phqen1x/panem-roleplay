@@ -118,28 +118,24 @@ header {
   color: var(--accent);
 }
 
-/* Anchored from the toggle's *left* edge growing rightward, not its right
-   edge growing leftward -- most of these toggles (crime's target selects,
-   travel's location/district selects, ...) sit mid-row after a label, with
-   free space to their right inside the panel but comparatively little to
-   their left before the viewport edge. A long option label (e.g. "Some
-   Reasonably Long Character Name Here (npc)" in /steal's target list) used
-   to force the menu wider than the toggle while it was still anchored
-   `right: 0`, pushing its *left* edge past `x: 0` and off-screen --
-   "the dropdown gets cut off" was really its own left portion rendering
-   further left than the viewport. `#character-select` below is the one
-   exception (flush to the header's own right edge via `margin-left: auto`)
-   and gets its own override back to right-anchored growth, since for
-   *that* wrapper growing left is the safe direction and growing right
-   would push it off the right edge instead. `max-width` plus wrapping
-   (no `white-space: nowrap` on the buttons) caps how wide either direction
-   can grow in the first place, so even a very long label just wraps onto a
-   second line instead of pushing the menu past either edge. */
+/* `tabs/_shared.js`'s `positionMenu()` always pins this to explicit,
+   viewport-clamped pixel coordinates (`position: fixed`, inline `top`/
+   `left`/`min-width`) the moment it's shown, rather than anchoring it
+   with plain CSS relative to the toggle -- an ordinary CSS anchor (e.g.
+   `top: calc(100% + 4px)`/`right: 0`) assumes `getBoundingClientRect()`
+   and the viewport describe the same visible area it resolves against,
+   which doesn't reliably hold inside Discord's Activity iframe embedding
+   (the same reason a native `<select>` popup is unusable here to begin
+   with -- see `dropdown()`'s own comment). The `position`/`top`/`left`
+   below are only this menu's state before JS has positioned it in the
+   first paint of the click/focus handler that unhides it; `max-width`
+   plus wrapping (no `white-space: nowrap` on the buttons) still caps how
+   wide it can grow either direction, so even a very long label just
+   wraps onto a second line instead of pushing it past an edge. */
 .custom-select-menu {
   position: absolute;
   top: calc(100% + 4px);
   left: 0;
-  min-width: 100%;
   max-width: min(320px, calc(100vw - 24px));
   background: var(--panel);
   border: 1px solid var(--border);
@@ -151,11 +147,6 @@ header {
   max-height: 240px;
   overflow-y: auto;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
-}
-
-#character-select .custom-select-menu {
-  left: auto;
-  right: 0;
 }
 
 .custom-select-menu button {
@@ -178,6 +169,17 @@ header {
   background: var(--accent);
   color: #0b0d12;
   font-weight: 600;
+}
+
+.custom-select-menu .custom-select-empty {
+  padding: 8px 14px;
+  color: var(--muted);
+  font-size: 13.5px;
+  font-style: italic;
+}
+
+.searchable-combobox .search-input {
+  width: 100%;
 }
 
 .world-clock {
@@ -218,48 +220,106 @@ header {
   50% { opacity: 0.6; transform: scale(0.9); }
 }
 
+/* The launcher shell: a persistent sidebar (`#tab-nav`) alongside the
+   open tab's own content (`#tab-root`), replacing the old header-row
+   tab bar now that there are enough tabs (19, plus 3 staff-only) that a
+   horizontal strip no longer fit without its own horizontal scroller.
+   Below the `max-width: 700px` breakpoint this collapses to a single
+   column with the sidebar hidden entirely -- `#tab-dock` (a small fixed
+   set of shortcuts) and Home's own app grid take over as the way to
+   reach a tab instead, the same "a few pinned apps plus a home screen"
+   split a phone's own launcher uses. */
+#shell-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  align-items: stretch;
+}
+
 #tab-nav {
   display: flex;
-  align-items: center;
-  gap: 5px;
+  flex-direction: column;
+  gap: 3px;
+  width: 220px;
+  flex-shrink: 0;
   background: color-mix(in srgb, var(--bg) 75%, var(--panel));
-  padding: 4px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  /* Staff sees enough extra tabs (Staff, History, ...) that this nav's
-     natural width can outgrow the header -- without `min-width: 0` a flex
-     item never shrinks past its content's own intrinsic width (the same
-     flexbox trap work.css's own `main` rule documents), so `header`'s
-     `flex-wrap: wrap` (style.css) had nowhere to reclaim space from except
-     wrapping everything *after* this nav -- world clock, character select,
-     and the theme picker last of all -- onto a second line, left-aligned
-     under the brand instead of staying pinned to the header's right edge.
-     Letting this nav scroll horizontally instead keeps every later header
-     item on the first line regardless of how many tabs are showing. */
-  min-width: 0;
-  overflow-x: auto;
-  -webkit-overflow-scrolling: touch;
+  padding: 14px 10px;
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
   scrollbar-width: thin;
+  /* `body` only sets `min-height: 100vh` (not a fixed height), so the
+     page itself -- not some inner panel -- is what actually scrolls once
+     `#tab-root`'s content runs long. `position: sticky` is what keeps
+     this sidebar in view through that scroll without needing to know the
+     header's exact height: it scrolls normally until its own top edge
+     reaches the viewport's top (`top: 0`), then holds there while the
+     rest of the page keeps moving underneath it -- no fragile pixel
+     offset to keep in sync with the header's (variable, safe-area-
+     dependent) real height. `align-self: flex-start` opts this one flex
+     item out of `#shell-body`'s default cross-axis stretch -- stretched
+     to `#tab-root`'s full height, it would already fill the available
+     space with nowhere left to "stick" to. */
+  position: sticky;
+  top: 0;
+  align-self: flex-start;
+  max-height: 100vh;
 }
 
 #tab-nav button {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 10px;
+  width: 100%;
   background: transparent;
   color: var(--muted);
   border: 1px solid transparent;
-  padding: 7px 14px;
+  padding: 9px 12px;
   border-radius: 6px;
   font-family: var(--font-sans);
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
   cursor: pointer;
   transition: all 0.18s ease;
   white-space: nowrap;
+  text-align: left;
+}
+
+/* The mobile bottom dock (`#tab-dock`) -- hidden entirely on desktop,
+   where the sidebar above already reaches every tab. Shares the same
+   button/icon styling as the sidebar (`#tab-nav button`/`svg` rules
+   above) via this combined selector, just laid out as an icon-over-
+   label column instead of an icon-beside-label row. */
+#tab-dock {
+  display: none;
+}
+
+#tab-dock button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid transparent;
+  padding: 6px 4px;
+  border-radius: 8px;
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  flex: 1;
+  min-width: 0;
+}
+
+#tab-dock button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
 }
 
 #tab-nav button svg,
+#tab-dock button svg,
 .tab-icon {
   width: 15px !important;
   height: 15px !important;
@@ -272,12 +332,14 @@ header {
   transition: opacity 0.18s ease;
 }
 
-#tab-nav button:hover {
+#tab-nav button:hover,
+#tab-dock button:hover {
   color: var(--text);
   background: color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
-#tab-nav button.active {
+#tab-nav button.active,
+#tab-dock button.active {
   background: linear-gradient(
     180deg,
     color-mix(in srgb, var(--accent) 26%, var(--panel)) 0%,
@@ -289,7 +351,8 @@ header {
   font-weight: 600;
 }
 
-#tab-nav button.active svg {
+#tab-nav button.active svg,
+#tab-dock button.active svg {
   opacity: 1;
   color: var(--accent);
   filter: drop-shadow(0 0 6px color-mix(in srgb, var(--accent) 60%, transparent));
@@ -300,14 +363,19 @@ header {
   max-width: 1460px;
   width: 100%;
   margin: 0 auto;
-  /* `body` is a flex container (style.css), making this a flex item --
-     flex items default to `min-width: auto`, which refuses to shrink
-     below their content's intrinsic size regardless of `width: 100%`
-     above (the classic flexbox "overflow:auto child doesn't actually
-     scroll, it blows out its ancestor instead" trap). Without this, an
-     oversized child (e.g. a wide table.data-table on a narrow phone)
-     would widen this box -- and the whole page -- past the viewport
-     instead of scrolling within its own `overflow-x: auto`. */
+  /* `#shell-body` is a row flex container, making this a flex item on
+     that axis too -- `flex: 1` is what actually claims the width left
+     over after the sidebar's fixed 220px, same as `#shell-body` itself
+     claiming its own share of `body`'s column flex below the header.
+     `min-width: 0` is still needed alongside it: flex items default to
+     `min-width: auto`, which refuses to shrink below their content's
+     intrinsic size regardless of `flex`/`width` above (the classic
+     flexbox "overflow:auto child doesn't actually scroll, it blows out
+     its ancestor instead" trap). Without this, an oversized child (e.g.
+     a wide table.data-table on a narrow phone) would widen this box --
+     and the whole page -- past the viewport instead of scrolling within
+     its own `overflow-x: auto`. */
+  flex: 1;
   min-width: 0;
 }
 
@@ -480,6 +548,19 @@ table.data-table td.lose {
   font-weight: 700;
   letter-spacing: 0.8px;
   color: #fff;
+}
+
+/* An optional image attached to a bulletin post (tabs/bulletin.js,
+   BulletinEntry.image_url) -- capped height so a huge or oddly-sized
+   image a player links to can't blow out the whole panel/page. */
+.bulletin-entry-image {
+  display: block;
+  width: 100%;
+  max-height: 260px;
+  object-fit: cover;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  margin-bottom: 10px;
 }
 
 .field-row {
@@ -735,6 +816,31 @@ table.data-table tr.clickable-row:hover {
   background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
+/* A plain `<input>` dropped straight into a `table.data-table` cell (e.g.
+   the Museum tab's "Wing"/"Position" fields, `tabs/museum.js`) had no
+   themed ancestor to match -- unlike a `.field-row`'s own inputs (see
+   that rule above), a table cell is neither, so these rendered as a
+   stock white browser box against the dark panel. `.qty-input` below
+   (Market's Qty column) already carries its own narrower override, which
+   wins on specificity regardless of rule order, so this stays the
+   general-purpose default for everything else. */
+table.data-table input:not([type="checkbox"]):not([type="radio"]) {
+  background: color-mix(in srgb, var(--bg) 75%, var(--panel));
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 5px 8px;
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  transition: border-color 0.2s, box-shadow 0.2s, background-color 0.2s;
+}
+
+table.data-table input:not([type="checkbox"]):not([type="radio"]):focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
 table.data-table .qty-input {
   width: 56px;
   background: color-mix(in srgb, var(--bg) 75%, var(--panel));
@@ -939,6 +1045,19 @@ table.data-table .stock-empty {
   align-items: start;
 }
 
+/* Grid items default to `min-width: auto`, which floors them at their
+   content's min-content size instead of the track's actual width -- here
+   that's the residents table/toolbar, wide enough that the panel (and
+   with it the whole grid) blows out past the viewport on a phone, and
+   `body`'s own `overflow-x: hidden` (style.css) then just clips the
+   overflow instead of letting it scroll, cutting the tab off rather than
+   showing all of it. `min-width: 0` lets each panel actually shrink to
+   its track, so the table's nearer `overflow-x: auto` (below) is what
+   scrolls instead. */
+.social-layout > .panel {
+  min-width: 0;
+}
+
 @media (max-width: 1080px) {
   .social-layout {
     grid-template-columns: 1fr;
@@ -1077,6 +1196,9 @@ table.data-table .stock-empty {
   border-radius: 12px;
   width: 90%;
   max-width: 520px;
+  max-height: 85vh;
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
   transform: translateY(20px);
   transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
@@ -1084,6 +1206,156 @@ table.data-table .stock-empty {
 
 .modal-overlay.open .dossier-card {
   transform: translateY(0);
+}
+
+/* `.dossier-header` stays put; the view/edit bodies below it (long
+   backstories, or the profile-edit form's full field set) scroll
+   within the card instead of pushing it past the viewport -- same
+   fixed-header/scrolling-body split as `.guide-modal-card`. */
+.dossier-card .dossier-header {
+  flex: 0 0 auto;
+}
+
+.dossier-card .dossier-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* Reaction-event pop-up (`panem_shared.reactions`, `app.js`'s own global
+   poll) -- shares `.modal-overlay` above (fixed/centered/backdrop) but
+   isn't the dossier's header+avatar layout, just a prompt, a countdown,
+   and up to 3 choice buttons, so it gets its own plain card instead of
+   `.dossier-card`. Not closeable by clicking outside it (no close
+   button, no overlay click handler) -- answering it, or letting it time
+   out, is the point. */
+.reaction-modal-card {
+  background: var(--panel);
+  border: 1px solid var(--accent);
+  box-shadow: 0 0 30px rgba(0, 0, 0, 0.8), 0 0 20px color-mix(in srgb, var(--accent) 25%, transparent);
+  border-radius: 12px;
+  width: 90%;
+  max-width: 480px;
+  padding: 22px 24px;
+  transform: translateY(20px);
+  transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.modal-overlay.open .reaction-modal-card {
+  transform: translateY(0);
+}
+
+.reaction-modal-card h2 {
+  margin-top: 0;
+  font-family: var(--font-serif);
+  font-size: 17px;
+  font-weight: 700;
+  color: #fff;
+}
+
+/* Getting-Started guide pop-up (`app.js`'s `buildGuideOverlay`) -- shown
+   once automatically on a viewer's first launch (tracked in
+   localStorage, same convention as `TAB_USAGE_STORAGE_KEY`) and
+   reopenable any time via the header's `#guide-button`. Unlike the
+   reaction modal above, this one *is* closeable by clicking outside it
+   or the "x" (`.btn-close-modal`, already used by the dossier modal) --
+   there's no time-limited choice to force here. */
+.guide-button {
+  font-size: 15px;
+  font-weight: 700;
+  font-family: var(--font-serif);
+}
+
+.guide-modal-card {
+  background: var(--panel);
+  border: 1px solid var(--accent);
+  box-shadow: 0 0 30px rgba(0, 0, 0, 0.8), 0 0 20px color-mix(in srgb, var(--accent) 25%, transparent);
+  border-radius: 12px;
+  width: 90%;
+  max-width: 560px;
+  max-height: 85vh;
+  display: flex;
+  flex-direction: column;
+  transform: translateY(20px);
+  transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.modal-overlay.open .guide-modal-card {
+  transform: translateY(0);
+}
+
+.guide-modal-card .dossier-header {
+  flex: 0 0 auto;
+}
+
+.guide-modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 20px 24px 24px;
+  overflow-y: auto;
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+
+/* Prev/Next/Finish nav bar -- paginates `GUIDE_PAGES` (`app.js`'s
+   `buildGuideOverlay`) one section per page instead of one long scroll,
+   same "manageable bite, not a wall of text" shape as a tutorial
+   carousel. `flex: 0 0 auto` so it never gets squeezed by `.guide-modal-
+   body`'s scroll area above it. */
+.guide-modal-footer {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 24px;
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--accent) 6%, var(--panel));
+}
+
+.guide-page-indicator {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.guide-modal-footer-buttons {
+  display: flex;
+  gap: 8px;
+}
+
+.guide-modal-body h3 {
+  font-family: var(--font-serif);
+  font-size: 14px;
+  margin: 18px 0 6px;
+  color: var(--accent);
+}
+
+.guide-modal-body h3:first-child {
+  margin-top: 0;
+}
+
+.guide-modal-body ul,
+.guide-modal-body ol {
+  margin: 0 0 4px;
+  padding-left: 20px;
+}
+
+.guide-modal-body li {
+  margin-bottom: 3px;
+}
+
+.guide-modal-body p {
+  margin: 0 0 4px;
+}
+
+.guide-modal-body code {
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel));
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 12.5px;
 }
 
 .dossier-header {
@@ -1236,13 +1508,120 @@ table.data-table .btn {
   width: 100%;
   max-width: 320px;
   aspect-ratio: 3 / 4;
-  border-radius: 8px;
+  border-radius: 12px;
   background: #171a20;
   overflow: hidden;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+  border: 1px solid var(--border);
 }
 
 .avatar-preview.small {
   max-width: 160px;
+}
+
+.avatar-portrait-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center top;
+  border-radius: inherit;
+  transition: opacity 0.2s ease;
+}
+
+.avatar-portrait-placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px;
+  color: var(--text-muted, #8e95a5);
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px dashed rgba(255, 255, 255, 0.15);
+  border-radius: inherit;
+  text-align: center;
+  user-select: none;
+}
+
+.avatar-portrait-placeholder svg {
+  width: 36px;
+  height: 36px;
+  opacity: 0.6;
+}
+
+.avatar-portrait-placeholder span {
+  font-size: 11.5px;
+  line-height: 1.4;
+  letter-spacing: 0.02em;
+  opacity: 0.85;
+}
+
+.avatar-upload-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0 12px;
+  padding: 12px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.avatar-upload-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.avatar-file-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.avatar-file-label {
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  user-select: none;
+}
+
+.avatar-file-label svg {
+  width: 15px;
+  height: 15px;
+  stroke: currentColor;
+}
+
+.avatar-file-name {
+  font-size: 12px;
+  color: var(--text-muted, #8e95a5);
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.avatar-file-name.has-file {
+  color: var(--text, #e2e8f0);
+  font-weight: 500;
+}
+
+.avatar-file-name.is-uploaded {
+  color: #10b981;
+  font-weight: 500;
 }
 
 .layer-stack {
@@ -1758,6 +2137,446 @@ svg.ui-icon {
   max-height: 48px;
 }
 
+/* Home's own app shortcuts ("Jump back in"/"Recent"/"All Apps") -- the
+   same icon+label shape `#tab-nav`/`#tab-dock` buttons use, just laid
+   out as a wrapping grid of tiles instead of a fixed list/row, since
+   this is the one place every tab (not just the dock's curated few) has
+   to be reachable without the desktop sidebar -- see `#shell-body`'s own
+   comment above for why that sidebar is desktop-only. */
+.app-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
+  gap: 10px;
+}
+
+.app-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  background: color-mix(in srgb, var(--bg) 70%, var(--panel));
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 6px;
+  color: var(--text);
+  cursor: pointer;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: center;
+  transition: border-color 0.15s ease, transform 0.1s ease;
+}
+
+.app-tile:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+
+.app-tile svg {
+  width: 22px !important;
+  height: 22px !important;
+  max-width: 22px !important;
+  max-height: 22px !important;
+  opacity: 0.85;
+}
+
+/* Home's own app-grid tiles (`tabs/home.js`'s `TAB_TILE_COLORS`) -- a
+   solid per-app color instead of the plain dark card every other
+   `.app-tile` (and everything else on this page) uses, so the grid
+   actually pops the way a phone's own home-screen icons do rather than
+   reading as one more uniformly dark panel. `color: #fff` here is what
+   turns the icon white too -- `renderTabIcon`'s SVGs stroke in
+   `currentColor`, which resolves against this. */
+.app-tile.app-tile-colored {
+  border-color: transparent;
+  color: #fff;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+}
+
+.app-tile.app-tile-colored:hover {
+  border-color: rgba(255, 255, 255, 0.5);
+  filter: brightness(1.12);
+}
+
+.app-tile.app-tile-colored svg {
+  opacity: 1;
+}
+
+.app-tile span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+/* =========================================================================
+   Home Hub Redesign: Welcoming Header, Search, Recently Opened & Categorized Rows
+   ========================================================================= */
+
+.home-launcher-container {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin-bottom: 24px;
+}
+
+.home-welcome-header {
+  padding: 8px 4px 4px 4px;
+}
+
+.home-welcome-title {
+  font-family: var(--font-serif);
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--text);
+  margin: 0 0 4px 0;
+  line-height: 1.25;
+}
+
+.home-welcome-sub {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  color: var(--muted);
+  margin: 0;
+  line-height: 1.4;
+}
+
+/* Rounded Pill Search Bar */
+.home-search-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  margin-top: 4px;
+}
+
+.home-search-icon {
+  position: absolute;
+  left: 14px;
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.home-search-input {
+  width: 100%;
+  background: color-mix(in srgb, var(--panel) 75%, var(--bg));
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 11px 38px 11px 40px;
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  color: var(--text);
+  outline: none;
+  transition: all 0.2s ease;
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.2);
+}
+
+.home-search-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+  background: color-mix(in srgb, var(--panel) 90%, var(--bg));
+}
+
+.home-search-clear {
+  position: absolute;
+  right: 12px;
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  font-size: 14px;
+  cursor: pointer;
+  padding: 4px 6px;
+  border-radius: 50%;
+  transition: color 0.15s ease;
+}
+
+.home-search-clear:hover {
+  color: var(--text);
+}
+
+/* Section Header */
+.home-section-header h2 {
+  font-family: var(--font-serif);
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--text);
+  margin: 0 0 10px 2px;
+  text-transform: none;
+}
+
+.home-section-header.browse-header h2 {
+  font-size: 17px;
+  margin-top: 12px;
+  margin-bottom: 10px;
+}
+
+/* Recently Opened Shelf */
+.home-recent-section {
+  margin-top: 6px;
+  margin-bottom: 8px;
+}
+
+.home-recent-shelf {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  overflow-x: auto;
+  padding: 2px 2px 8px 2px;
+  scrollbar-width: thin;
+}
+
+.home-recent-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  background: color-mix(in srgb, var(--panel) 60%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 8px 10px;
+  cursor: pointer;
+  transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+  flex-shrink: 0;
+}
+
+.home-recent-tile:hover {
+  border-color: var(--accent);
+  transform: translateY(-2px);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  background: color-mix(in srgb, var(--panel) 90%, transparent);
+}
+
+.home-recent-tile:active {
+  transform: scale(0.96);
+}
+
+.home-recent-icon-wrap {
+  width: 44px;
+  height: 44px;
+  border-radius: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.3);
+  transition: transform 0.18s ease;
+}
+
+.home-recent-icon-wrap svg {
+  width: 22px !important;
+  height: 22px !important;
+  opacity: 1 !important;
+}
+
+.home-recent-label {
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text);
+  text-align: center;
+  max-width: 64px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* DESKTOP SPEC: Only show the icon in recently opened, NO TEXT */
+@media (min-width: 701px) {
+  .home-recent-tile {
+    padding: 6px;
+    border-radius: 15px;
+    gap: 0;
+  }
+  .home-recent-label {
+    display: none !important;
+  }
+}
+
+/* Category Filter Bar */
+.home-category-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 2px 2px 10px 2px;
+  margin-bottom: 6px;
+  scrollbar-width: none;
+}
+
+.home-category-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.home-category-tab {
+  background: color-mix(in srgb, var(--panel) 60%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 7px 15px;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+  cursor: pointer;
+  transition: all 0.18s ease;
+  white-space: nowrap;
+}
+
+.home-category-tab:hover {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  background: color-mix(in srgb, var(--panel) 90%, transparent);
+}
+
+.home-category-tab.active {
+  background: color-mix(in srgb, var(--accent) 20%, var(--panel));
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 24%, transparent);
+}
+
+/* Categorized Apps Group Card */
+.home-category-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px;
+}
+
+.home-category-card {
+  background: color-mix(in srgb, var(--panel) 80%, var(--bg));
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  overflow: hidden;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.home-category-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 18px;
+  background: color-mix(in srgb, var(--panel) 95%, var(--bg));
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 45%, transparent);
+}
+
+.home-category-card-title {
+  font-family: var(--font-serif);
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.home-category-card-count {
+  font-family: var(--font-sans);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* Clickable App Rows */
+.home-app-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  background: transparent;
+  border: none;
+  border-top: 1px solid color-mix(in srgb, var(--border) 40%, transparent);
+  padding: 13px 18px;
+  cursor: pointer;
+  text-align: left;
+  transition: all 0.18s ease;
+  color: var(--text);
+  font-family: var(--font-sans);
+}
+
+.home-app-row:first-child {
+  border-top: none;
+}
+
+.home-app-row:hover {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.home-app-row:active {
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  transform: scale(0.992);
+}
+
+.home-app-icon {
+  width: 42px;
+  height: 42px;
+  border-radius: 13px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+  transition: transform 0.18s ease;
+}
+
+.home-app-icon svg {
+  width: 20px !important;
+  height: 20px !important;
+  opacity: 1 !important;
+}
+
+.home-app-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.home-app-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.home-app-subtitle {
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.home-app-chevron {
+  font-size: 20px;
+  line-height: 1;
+  color: var(--muted);
+  padding-left: 6px;
+  transition: transform 0.18s ease, color 0.18s ease;
+}
+
+.home-app-row:hover .home-app-chevron {
+  color: var(--accent);
+  transform: translateX(3px);
+}
+
+.home-empty-search {
+  padding: 40px 16px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 14px;
+  background: color-mix(in srgb, var(--panel) 40%, transparent);
+  border: 1px dashed var(--border);
+  border-radius: 16px;
+}
+
 .meter-row {
   margin-bottom: 10px;
 }
@@ -1782,6 +2601,63 @@ svg.ui-icon {
   height: 100%;
 }
 
+/* Home's Meters panel (`tabs/home.js`'s `metersPanel`) flashes its own
+   border/glow when any one meter is at or below `VITALS_WARN_THRESHOLD_
+   PERCENT`/`_DANGER_...` ("percent remaining" -- hunger/thirst inverted
+   first, see `vitalSeverity` in home.js) -- `danger` wins over `warn` if
+   both apply to different meters at once, and takes the faster/brighter
+   animation since it's the more urgent of the two. The affected meter
+   row(s) also get a plain color tint (no animation -- five bars all
+   flashing at once would be visual noise), so it's clear *which* meter
+   is the reason the whole panel is flashing. */
+.panel.vitals-warn {
+  animation: vitals-flash-warn 1.6s ease-in-out infinite;
+}
+
+.panel.vitals-danger {
+  animation: vitals-flash-danger 1.1s ease-in-out infinite;
+}
+
+@keyframes vitals-flash-warn {
+  0%,
+  100% {
+    border-color: var(--border);
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
+  }
+  50% {
+    border-color: var(--warn);
+    box-shadow: 0 0 16px color-mix(in srgb, var(--warn) 55%, transparent);
+  }
+}
+
+@keyframes vitals-flash-danger {
+  0%,
+  100% {
+    border-color: var(--border);
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
+  }
+  50% {
+    border-color: var(--danger);
+    box-shadow: 0 0 18px color-mix(in srgb, var(--danger) 60%, transparent);
+  }
+}
+
+.meter-row.vitals-warn .meter-label {
+  color: var(--warn);
+}
+
+.meter-row.vitals-danger .meter-label {
+  color: var(--danger);
+}
+
+.meter-row.vitals-warn .meter-fill {
+  background: var(--warn);
+}
+
+.meter-row.vitals-danger .meter-fill {
+  background: var(--danger);
+}
+
 .affliction-list,
 .mode-switch-bullets {
   margin: 0;
@@ -1804,18 +2680,60 @@ svg.ui-icon {
 @media (max-width: 700px) {
   #tab-root {
     padding: 16px 14px;
+    /* Room for the fixed `#tab-dock` bar below, same reasoning the dock's
+       own rule documents -- otherwise the last bit of every tab's content
+       sits behind it, reachable only by scrolling the dock itself out of
+       the way (it's fixed, so that never happens). */
+    padding-bottom: calc(76px + var(--safe-bottom));
   }
 
   .panel {
     padding: 16px 16px;
   }
 
+  /* The sidebar is desktop-only -- below this breakpoint, `#tab-dock`'s
+     small fixed set of shortcuts plus Home's own app grid are how a tab
+     gets reached instead (see this file's `#shell-body` comment). */
   #tab-nav {
-    gap: 4px;
-    padding: 3px;
-    width: 100%;
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
+    display: none;
+  }
+
+  /* `global-footer`'s district/motto telemetry is a nice-to-have on a
+     wide desktop view; on a phone it would otherwise sit directly above
+     (or, worse, get visually confused with) the fixed dock bar below, so
+     it's dropped here the same way `.brand-subtitle`/`#discord-status-
+     text` already are in style.css's own mobile breakpoint. */
+  #global-footer {
+    display: none;
+  }
+
+  #tab-dock {
+    display: flex;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 15;
+    justify-content: space-around;
+    align-items: center;
+    background: color-mix(in srgb, var(--bg) 92%, black);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    border-top: 1px solid var(--border);
+    padding: 6px 8px calc(6px + var(--safe-bottom));
+    padding-left: calc(8px + var(--safe-left));
+    padding-right: calc(8px + var(--safe-right));
+  }
+
+  #tab-dock button {
+    padding: 6px 4px;
+    border-radius: 12px;
+    transition: all 0.16s ease;
+  }
+
+  #tab-dock button.active {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
   }
 
   #tab-nav button {
@@ -1888,6 +2806,42 @@ svg.ui-icon {
 .sound-picker-toggle:hover {
   background: var(--accent);
   color: var(--panel);
+}
+
+/* --------------------------------- Header: My Profile button */
+/* The rightmost header item -- the current character's own faceclaim,
+   circular, opening `profileOverlay` (`app.js`'s `buildProfileOverlay`)
+   on click. Shows the "user" placeholder glyph (`renderIcon`) until a
+   character with an avatar is selected; `#profile-button-avatar` itself
+   stays `hidden` until `updateProfileButtonAvatar` has a real URL to
+   give it, rather than ever pointing it at a broken/empty `src`. */
+.profile-button {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  margin-left: 4px;
+  border-radius: 50%;
+  border: 1px solid var(--accent);
+  background: color-mix(in srgb, var(--panel) 80%, var(--accent));
+  color: var(--accent);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  flex-shrink: 0;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.profile-button:hover {
+  border-color: var(--text);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 50%, transparent);
+}
+
+#profile-button-avatar {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
 
 .sound-picker-popup {
@@ -2021,6 +2975,143 @@ svg.ui-icon {
 
 .sound-actions {
   margin-top: 10px;
+}
+
+/* The Capitol's 3D map (`map3d/city.js`) and everything it opens --
+   customizer, pet store, property interior. */
+
+.map3d-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  position: relative;
+}
+
+.map3d-toolbar {
+  display: flex;
+  gap: 10px;
+}
+
+.map3d-canvas-wrap {
+  position: relative;
+}
+
+.map3d-canvas {
+  display: block;
+  width: 100%;
+  max-width: 960px;
+  aspect-ratio: 960 / 540;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: #1a2230;
+}
+
+.map3d-hud {
+  position: absolute;
+  left: 16px;
+  bottom: 16px;
+  padding: 6px 12px;
+  background: rgba(10, 12, 16, 0.75);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--text);
+  pointer-events: none;
+  min-height: 1em;
+}
+
+.map3d-overlay-host:empty {
+  display: none;
+}
+
+.map3d-popup {
+  max-width: 640px;
+}
+
+.map3d-customizer {
+  max-width: 720px;
+  max-height: 75vh;
+  overflow-y: auto;
+}
+
+.map3d-customizer-section {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+  margin-top: 10px;
+}
+
+.map3d-customizer-section:first-of-type {
+  border-top: none;
+  margin-top: 0;
+}
+
+.map3d-customizer h3 {
+  font-size: 15px;
+  font-family: var(--font-serif);
+  margin: 0 0 6px;
+}
+
+.map3d-customizer-subhead {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  margin: 10px 0 6px;
+}
+
+.map3d-swatch-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, 40px);
+  gap: 6px;
+}
+
+.map3d-swatch,
+.map3d-letter-swatch {
+  width: 40px;
+  height: 40px;
+  border-radius: 6px;
+  border: 2px solid var(--border);
+  background-color: #222;
+  background-size: cover;
+  background-position: center top;
+  cursor: pointer;
+  padding: 0;
+}
+
+.map3d-letter-swatch {
+  color: var(--text);
+  font-weight: 700;
+  font-size: 13px;
+}
+
+.map3d-swatch.active,
+.map3d-letter-swatch.active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.map3d-swatch-palette {
+  background-size: 300% 300%;
+}
+
+.map3d-interior-layout {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.map3d-interior-sidebar {
+  flex: 1 1 220px;
+  min-width: 200px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.map3d-nudge-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 40px);
+  gap: 4px;
 }
 
 /* Staff tab > Users: a player card per search result, one collapsible

@@ -13,9 +13,7 @@ guild not yet re-run through that script since it started creating the
 `Board` thread (or a `discord_channels` row left pointing at a deleted
 thread) falls back to a loudly logged no-op / a caught, logged send
 failure rather than crashing the tick loop -- re-running `setup_guild.py`
-is idempotent and fixes both. `CharacterArrived` isn't a message at all
--- it's how `panem_sim` tells the bot a cross-district trip finished, so
-this can grant/revoke the "visitor" district role directly (FR-LOC-9).
+is idempotent and fixes both.
 
 Also subscribes to Redis `SIM_ALERTS_CHANNEL` (`panem_shared.redis_keys`)
 and forwards whatever `panem_sim` publishes there straight to
@@ -43,6 +41,7 @@ from panem_bot.strings import t
 from panem_shared import constants
 from panem_shared.db.models import (
     Character,
+    DialogueSettings,
     DiscordChannel,
     Npc,
     PanemHistoryEntry,
@@ -54,14 +53,15 @@ from panem_shared.enums import ChannelKind, SceneKind
 from panem_shared.events import (
     WORLD_EVENTS_CHANNEL,
     Bulletin,
-    CharacterArrived,
     CharacterDied,
     NarrationLine,
     NpcChatter,
+    VitalsLow,
     parse_message,
 )
 from panem_shared.logging import get_logger
 from panem_shared.redis_keys import SIM_ALERTS_CHANNEL
+from panem_shared.vitals import Severity
 
 if TYPE_CHECKING:
     from panem_bot.bot import PanemBot
@@ -220,6 +220,14 @@ async def _handle_npc_chatter(bot: PanemBot, event: NpcChatter) -> None:
         history_entries = (await session.execute(select(PanemHistoryEntry))).scalars().all()
         world_lore = await session.get(WorldLoreSettings, 1)
         world_notes = world_lore.alternate_universe_notes if world_lore is not None else None
+        dialogue_settings = await session.get(DialogueSettings, 1)
+        dialogue_enabled = dialogue_settings is None or dialogue_settings.enabled
+
+    if not dialogue_enabled:
+        # The staff kill switch (`/staff dialogue disable`) silences NPCs
+        # entirely, not just the LLM -- no ambient chatter at all rather
+        # than falling back to a burst of canned lines.
+        return
 
     if forum_row is None or forum_row.webhook_id is None or forum_row.webhook_token is None:
         logger.warning(
@@ -257,6 +265,7 @@ async def _handle_npc_chatter(bot: PanemBot, event: NpcChatter) -> None:
             history=history,
             history_entries=history_entries,
             world_notes=world_notes,
+            dialogue_enabled=dialogue_enabled,
         )
         transcript.append((speaker.id, reply))
         lines.append((speaker, reply))
@@ -286,71 +295,11 @@ async def _handle_npc_chatter(bot: PanemBot, event: NpcChatter) -> None:
         )
 
 
-async def _resolve_district_role(
-    bot: PanemBot, guild: discord.Guild, district_id: int
-) -> discord.Role | None:
-    """Finds (never creates -- that's `scripts/setup_guild.py`'s job) the
-    role gating that district's forum: the `.env` override if set,
-    otherwise the role named after it, matching `setup_guild.py`'s own
-    `ensure_district_role` resolution order."""
-    override_id = bot.settings.role_id_override_for_district(district_id)
-    if override_id:
-        return guild.get_role(override_id)
-    district = bot.content.districts.get(district_id)
-    if district is None:
-        return None
-    return discord.utils.get(guild.roles, name=district.name)
-
-
-async def _handle_character_arrived(bot: PanemBot, event: CharacterArrived) -> None:
-    """FR-LOC-9: grant the destination district's role and drop the
-    origin's, for whichever of the two isn't the character's home
-    district (`Character.district_id`) -- the bot never grants or
-    revokes a character's home role itself (Discord onboarding is the
-    only path there, see the README), only the temporary "visiting
-    somewhere else" state this event represents. Not routed through
-    `OutboundQueue`: that queue paces *messages* per-thread, and a role
-    edit isn't one."""
-    guild = bot.get_guild(bot.settings.discord_guild_id)
-    if guild is None:
-        logger.warning("character_arrived_no_guild", character_id=event.character_id)
-        return
-
-    async with bot.db() as session:
-        character = await session.get(Character, event.character_id)
-        user = await session.get(User, character.user_id) if character is not None else None
-
-    if character is None or user is None:
-        logger.warning("character_arrived_no_character", character_id=event.character_id)
-        return
-
-    member = guild.get_member(user.discord_id)
-    if member is None:
-        try:
-            member = await guild.fetch_member(user.discord_id)
-        except discord.HTTPException:
-            logger.warning("character_arrived_no_member", character_id=event.character_id)
-            return
-
-    home_id = character.district_id
-    try:
-        if event.origin_district_id != home_id:
-            origin_role = await _resolve_district_role(bot, guild, event.origin_district_id)
-            if origin_role is not None and origin_role in member.roles:
-                await member.remove_roles(origin_role, reason="Panem travel: departed")
-        if event.district_id != home_id:
-            destination_role = await _resolve_district_role(bot, guild, event.district_id)
-            if destination_role is not None:
-                await member.add_roles(destination_role, reason="Panem travel: visiting")
-    except discord.HTTPException:
-        logger.warning("character_arrived_role_swap_failed", character_id=event.character_id)
-
-
 async def _handle_character_died(bot: PanemBot, event: CharacterDied) -> None:
     """A Simulation-mode character's `health` bottomed out
     (`panem_sim.systems.needs`/`apply_auto_death`) -- DM the owner so a
     death that happened with nobody watching the tick doesn't go
-    unnoticed, matching `CharacterArrived`'s guild/member lookup."""
+    unnoticed."""
     guild = bot.get_guild(bot.settings.discord_guild_id)
     if guild is None:
         logger.warning("character_died_no_guild", character_id=event.character_id)
@@ -382,18 +331,102 @@ async def _handle_character_died(bot: PanemBot, event: CharacterDied) -> None:
         )
 
 
+VITAL_LABELS: dict[str, str] = {
+    "health": "health",
+    "hunger": "hunger",
+    "thirst": "thirst",
+    "fatigue": "fatigue",
+    "sanity": "sanity",
+}
+"""`VitalsLow.vital`/`dock_fatigue`'s crossing-severity values are plain
+lowercase keys (`panem_shared.vitals`'s own vocabulary) -- these are the
+words that actually read naturally mid-sentence in `vitals_low_dm`
+("their **hunger** is...", not "their **Hunger** is...")."""
+
+VITAL_ADVICE: dict[str, str] = {
+    "health": "Use a medical good (`/heal`) -- health this low risks death.",
+    "hunger": "Eat something (`/eat`) before it starts costing you health.",
+    "thirst": "Drink something (`/drink`) before it starts costing you health.",
+    "fatigue": (
+        "Rest restores it automatically overnight (more with a roof over your head, "
+        "`/housing`), or energize with a coffee/tea good (`/energize`)."
+    ),
+    "sanity": "Entertain yourself (`/entertain`) or spend some time roleplaying to bring it back up.",
+}
+"""What `vitals_low_dm` tells the player to actually do about it --
+keyed the same as `VITAL_LABELS`."""
+
+SEVERITY_WORDS: dict[Severity, str] = {"warn": "getting low", "danger": "critically low"}
+
+
+async def send_vitals_low_dm(
+    bot: PanemBot, *, character_id: int, vital: str, severity: Severity, percent_remaining: float
+) -> None:
+    """DMs a character's owner that one of their meters just crossed a
+    warning threshold -- shared by `_handle_vitals_low` (events `panem_
+    sim.systems.needs` publishes for hunger/thirst/health/sanity) and
+    `panem_bot.cogs.proxy._apply_rp_credit` (fatigue's own crossing,
+    detected directly from `panem_shared.housing.dock_fatigue`'s return
+    value rather than a published event -- fatigue never changes inside
+    `panem_sim` at all, only here, so there's nothing for the sim to
+    publish). Same "DM best-effort, never raises" posture as `_handle_
+    character_died` above."""
+    guild = bot.get_guild(bot.settings.discord_guild_id)
+    if guild is None:
+        logger.warning("vitals_low_no_guild", character_id=character_id)
+        return
+
+    async with bot.db() as session:
+        character = await session.get(Character, character_id)
+        user = await session.get(User, character.user_id) if character is not None else None
+
+    if character is None or user is None:
+        logger.warning("vitals_low_no_character", character_id=character_id)
+        return
+
+    member = guild.get_member(user.discord_id)
+    if member is None:
+        try:
+            member = await guild.fetch_member(user.discord_id)
+        except discord.HTTPException:
+            logger.warning("vitals_low_no_member", character_id=character_id)
+            return
+
+    with contextlib.suppress(discord.Forbidden):
+        await member.send(
+            t(
+                "vitals_low_dm",
+                name=character.name,
+                vital=VITAL_LABELS.get(vital, vital),
+                severity=SEVERITY_WORDS[severity],
+                percent=round(percent_remaining),
+                advice=VITAL_ADVICE.get(vital, ""),
+            )
+        )
+
+
+async def _handle_vitals_low(bot: PanemBot, event: VitalsLow) -> None:
+    await send_vitals_low_dm(
+        bot,
+        character_id=event.character_id,
+        vital=event.vital,
+        severity=event.severity,
+        percent_remaining=event.percent_remaining,
+    )
+
+
 async def _dispatch(bot: PanemBot, raw: Any) -> None:
     event = parse_message(raw)
     if isinstance(event, NarrationLine):
         await _handle_narration(bot, event)
     elif isinstance(event, Bulletin):
         await _handle_bulletin(bot, event)
-    elif isinstance(event, CharacterArrived):
-        await _handle_character_arrived(bot, event)
     elif isinstance(event, NpcChatter):
         await _handle_npc_chatter(bot, event)
     elif isinstance(event, CharacterDied):
         await _handle_character_died(bot, event)
+    elif isinstance(event, VitalsLow):
+        await _handle_vitals_low(bot, event)
 
 
 async def _handle_sim_alert(bot: PanemBot, raw: str) -> None:
@@ -408,8 +441,14 @@ async def _handle_sim_alert(bot: PanemBot, raw: str) -> None:
     if not isinstance(channel, discord.TextChannel):
         logger.warning("sim_alert_no_log_channel", message=raw)
         return
+    embed = discord.Embed(
+        title="🚨 Sim Alert",
+        description=raw,
+        color=discord.Color.red(),
+        timestamp=discord.utils.utcnow(),
+    )
     try:
-        await channel.send(f":rotating_light: **Sim alert:** {raw}")
+        await channel.send(embed=embed)
     except discord.HTTPException:
         logger.exception("sim_alert_send_failed")
 

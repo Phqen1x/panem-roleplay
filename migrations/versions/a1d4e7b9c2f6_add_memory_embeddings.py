@@ -1,7 +1,7 @@
 """add memories.embedding / embedding_model (semantic NPC memory recall)
 
 Revision ID: a1d4e7b9c2f6
-Revises: e8c9d0f1a2b3
+Revises: c3f81a6d9e42
 Create Date: 2026-10-06 12:00:00.000000
 
 """
@@ -16,7 +16,7 @@ from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
 revision: str = "a1d4e7b9c2f6"
-down_revision: str | None = "e8c9d0f1a2b3"
+down_revision: str | None = "c3f81a6d9e42"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

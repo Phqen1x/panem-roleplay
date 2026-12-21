@@ -32,7 +32,9 @@ class SequenceRng:
 
 def make_goods() -> dict[str, Good]:
     return {
-        good_id: Good(id=good_id, name=good_id.replace("_", " ").title(), base_price=10.0, category="stolen")
+        good_id: Good(
+            id=good_id, name=good_id.replace("_", " ").title(), base_price=10.0, category="stolen"
+        )
         for good_id in constants.SHIPMENT_LOOT_GOOD_IDS
     }
 
@@ -125,6 +127,13 @@ class TestCheckCanStealShipment:
         with pytest.raises(NotAllowed) as exc_info:
             shipments_svc.check_can_steal_shipment(character, shipment, 10)
         assert exc_info.value.reason_key == "shipment_jailed"
+
+    def test_raises_when_passed_out(self):
+        character = make_character(passed_out_until_tick=100)
+        shipment = make_shipment()
+        with pytest.raises(NotAllowed) as exc_info:
+            shipments_svc.check_can_steal_shipment(character, shipment, 10)
+        assert exc_info.value.reason_key == "shipment_passed_out"
 
     def test_raises_when_expired(self):
         character = make_character()

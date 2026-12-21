@@ -56,25 +56,33 @@ from panem_api.dashboard_routes import (
     build_affliction_types_router,
     build_ambient_router,
     build_blackmarket_router,
+    build_bulletin_router,
     build_characters_router,
     build_crime_router,
     build_district_lore_router,
+    build_events_router,
+    build_hobbies_router,
     build_housing_router,
     build_identify_router,
     build_jail_router,
     build_layers_router,
     build_market_router,
+    build_museum_router,
     build_pay_router,
+    build_reactions_router,
     build_residents_router,
     build_rp_mode_router,
+    build_rumors_router,
     build_social_router,
     build_staff_router,
     build_theme_router,
     build_trade_router,
     build_travel_router,
     build_vitals_router,
+    build_weather_router,
     build_work_router,
 )
+from panem_api.map3d_routes import build_map3d_routers
 from panem_api.party_routes import build_party_router
 from panem_shared import constants, simtime
 from panem_shared.content.loader import ContentBundle
@@ -203,6 +211,18 @@ class WorldTimeResponse(BaseModel):
 
 class ActivityConfig(BaseModel):
     client_id: str
+    # Lets the frontend turn an absolute, `ACTIVITY_PUBLIC_URL`-based link
+    # (an uploaded avatar's `Character.avatar_url`, same string Discord's
+    # webhook posting needs verbatim) into a page-relative one before
+    # rendering it as an `<img>` inside the Activity -- Discord serves the
+    # Activity's HTML from its own `*.discordsays.com` origin and only
+    # proxies *relative*-path requests back to this app's real domain, so
+    # an absolute URL naming that real domain explicitly is still
+    # cross-origin from the iframe's own point of view and gets blocked by
+    # its CSP, even though it is "our own" server. Empty when unset, same
+    # as `activity_public_url` itself -- the frontend then leaves every
+    # URL untouched (today's behavior).
+    activity_public_url: str = ""
 
 
 class TokenExchangeRequest(BaseModel):
@@ -370,9 +390,11 @@ def create_app(
     max_characters_per_user: int = 1,
     discord_guild_id: int = 0,
     discord_token: str = "",
-    staff_role_id: int = 0,
+    staff_role_ids: frozenset[int] = frozenset(),
+    staff_user_ids: frozenset[int] = frozenset(),
     donor_role_ids: frozenset[int] = frozenset(),
     log_channel_id: int = 0,
+    roleplay_role_id: int = 0,
     # Where staff-uploaded layer images get written/read (build_staff_
     # router's layer-catalog endpoints); defaults to the real bundled
     # `static/` dir. Overridable so tests can point it at a tmp_path
@@ -485,9 +507,9 @@ def create_app(
     @app.get("/activity/config", response_model=ActivityConfig)
     async def activity_config() -> ActivityConfig:
         """The Activity frontend's own client id (not a secret -- Discord
-        Activities embed it in the iframe URL already); lets the static
-        frontend avoid hardcoding it at build time."""
-        return ActivityConfig(client_id=discord_client_id)
+        Activities embed it in the iframe URL already) and public base URL;
+        lets the static frontend avoid hardcoding either at build time."""
+        return ActivityConfig(client_id=discord_client_id, activity_public_url=activity_public_url)
 
     @app.post("/activity/debug")
     async def activity_debug(report: ClientErrorReport) -> dict[str, bool]:
@@ -873,7 +895,8 @@ def create_app(
             content=content,
             discord_token=discord_token,
             discord_guild_id=discord_guild_id,
-            staff_role_id=staff_role_id,
+            staff_role_ids=staff_role_ids,
+            staff_user_ids=staff_user_ids,
             donor_role_ids=donor_role_ids,
         )
     )
@@ -915,11 +938,53 @@ def create_app(
             session_factory=session_factory,
             discord_token=discord_token,
             discord_guild_id=discord_guild_id,
-            staff_role_id=staff_role_id,
+            staff_role_ids=staff_role_ids,
+            staff_user_ids=staff_user_ids,
         )
     )
     app.include_router(build_housing_router(content=content, session_factory=session_factory))
     app.include_router(build_vitals_router(content=content, session_factory=session_factory))
+    app.include_router(
+        build_hobbies_router(
+            content=content,
+            session_factory=session_factory,
+            discord_token=discord_token,
+            discord_guild_id=discord_guild_id,
+            staff_role_ids=staff_role_ids,
+            staff_user_ids=staff_user_ids,
+        )
+    )
+    app.include_router(build_museum_router(content=content, session_factory=session_factory))
+    app.include_router(build_weather_router(session_factory=session_factory))
+    app.include_router(
+        build_bulletin_router(
+            session_factory=session_factory,
+            discord_token=discord_token,
+            discord_guild_id=discord_guild_id,
+            staff_role_ids=staff_role_ids,
+            staff_user_ids=staff_user_ids,
+        )
+    )
+    app.include_router(
+        build_reactions_router(
+            session_factory=session_factory,
+            discord_token=discord_token,
+            discord_guild_id=discord_guild_id,
+            staff_role_ids=staff_role_ids,
+            staff_user_ids=staff_user_ids,
+        )
+    )
+    app.include_router(build_events_router(content=content, session_factory=session_factory))
+    app.include_router(
+        build_rumors_router(
+            content=content,
+            session_factory=session_factory,
+            discord_token=discord_token,
+            discord_guild_id=discord_guild_id,
+            staff_role_ids=staff_role_ids,
+            staff_user_ids=staff_user_ids,
+        )
+    )
     app.include_router(
         build_rp_mode_router(session_factory=session_factory, redis_client=redis_client)
     )
@@ -939,9 +1004,11 @@ def create_app(
             static_dir=static_dir or STATIC_DIR,
             discord_token=discord_token,
             discord_guild_id=discord_guild_id,
-            staff_role_id=staff_role_id,
+            staff_role_ids=staff_role_ids,
+            staff_user_ids=staff_user_ids,
             log_channel_id=log_channel_id,
             district_role_overrides=district_role_overrides,
+            roleplay_role_id=roleplay_role_id,
         )
     )
     app.include_router(
@@ -949,11 +1016,14 @@ def create_app(
             session_factory=session_factory,
             discord_token=discord_token,
             discord_guild_id=discord_guild_id,
-            staff_role_id=staff_role_id,
+            staff_role_ids=staff_role_ids,
+            staff_user_ids=staff_user_ids,
         )
     )
     app.include_router(build_party_router())
     app.include_router(build_ambient_router(session_factory=session_factory))
+    for map3d_router in build_map3d_routers(content=content, session_factory=session_factory):
+        app.include_router(map3d_router)
 
     uploads_root = static_dir or STATIC_DIR
     if uploads_root != STATIC_DIR:

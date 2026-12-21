@@ -18,10 +18,10 @@ STRINGS: dict[str, str] = {
     "mastery_needs_value": "Provide either shifts_completed or level.",
     "invalid_shifts_completed": "shifts_completed must be zero or greater.",
     "invalid_district": "Not a valid district.",
-    "no_district_role": "You don't have a district role yet -- pick one during onboarding, or "
-    "ask staff to assign one, before creating a character.",
-    "ambiguous_district_role": "You have more than one district role, so it's not clear which "
-    "district to create a character in -- ask staff to fix your roles.",
+    "capitol_requires_authorization": (
+        "Creating a Capitol character needs staff sign-off first -- ask a staff member to run "
+        "`/staff capitol authorize` for you, then try again."
+    ),
     "character_not_found": "Character not found.",
     "character_not_yours": "That's not your character.",
     "character_not_approved": "That character isn't approved yet.",
@@ -30,6 +30,9 @@ STRINGS: dict[str, str] = {
     "not_pending": "That character isn't awaiting approval.",
     "invalid_avatar_url": "Avatar must be an https image URL ending in .png, .jpg, .jpeg, .webp, or .gif "
     "(512 chars max).",
+    "avatar_required": "Upload a faceclaim image, or provide an image URL that works, to create a character.",
+    "avatar_url_unreachable": "That image URL doesn't load right now -- double check the link, or upload "
+    "the image instead.",
     "invalid_proxy_tag": "Tag must be 1-12 characters and can't start with `/` or `((`.",
     "proxy_tag_taken": "You're already using that tag for another character.",
     "character_created": "Character **{name}** submitted for approval.",
@@ -38,6 +41,7 @@ STRINGS: dict[str, str] = {
     "character_changes_dm": "Staff requested changes to **{name}**: {note}\nUse `/character edit` to resubmit.",
     "character_retired": "**{name}** has been retired.",
     "character_death_dm": "Your character **{name}** has died.\n\nCause of death: {cause}",
+    "vitals_low_dm": "**{name}**'s {vital} is {severity} ({percent}% left). {advice}",
     # Sessions / proxying (FR-PRX)
     "rp_needs_thread": "Use this inside a scene.",
     "rp_session_set": "You're now playing **{name}** in this scene.",
@@ -46,6 +50,7 @@ STRINGS: dict[str, str] = {
     "proxy_no_access": "**{name}** can't be here: {reason}.",
     "proxy_character_dead": "dead",
     "proxy_character_jailed": "jailed",
+    "proxy_passed_out": "passed out from exhaustion",
     "proxy_location_restricted": "no access to this location",
     "proxy_wrong_district": "not assigned to or currently in this district",
     "proxy_not_traveled": "hasn't traveled to this location yet",
@@ -67,6 +72,7 @@ STRINGS: dict[str, str] = {
     "where_ok": "**{name}** is at **{location}** ({district}).",
     "travel_pick_one": "Give either `location` or `district`, not both or neither.",
     "travel_jailed": "**{name}** is locked up and isn't going anywhere.",
+    "travel_passed_out": "**{name}** has passed out from exhaustion and isn't going anywhere.",
     "travel_already_in_transit": "**{name}** is already on a train -- check `/character status`.",
     "travel_same_district": "**{name}** is already there.",
     "travel_not_at_station": "**{name}** needs to be at **{station}** to catch a train.",
@@ -84,6 +90,7 @@ STRINGS: dict[str, str] = {
     "job_none_set": "**{name}** doesn't have a job set -- ask staff to set one with "
     "`/staff give job`.",
     "work_jailed": "**{name}** is locked up and can't work a shift.",
+    "work_passed_out": "**{name}** has passed out from exhaustion and can't work a shift.",
     "job_no_open_shift": "**{name}** doesn't have a shift open right now.",
     "job_wrong_district": "**{name}** isn't in their home district right now and can't work "
     "this shift -- come back once you've returned home.",
@@ -136,6 +143,7 @@ STRINGS: dict[str, str] = {
     "poach_nothing_to_poach": "There's nothing worth poaching here.",
     "poach_on_cooldown": "**{name}** already tried poaching this phase of the day.",
     "poach_jailed": "**{name}** is locked up and can't go poaching.",
+    "poach_passed_out": "**{name}** has passed out from exhaustion and can't go poaching.",
     "poach_ok": "**{name}** slips back with {qty}x {good}, unseen.",
     "poach_miss": "**{name}** can't land the shot and comes back empty-handed.",
     "poach_game_ready": "**{name}** nocks an arrow at the treeline -- go make the shot!",
@@ -171,10 +179,26 @@ STRINGS: dict[str, str] = {
         "**{name}** is in Life mode, which has no housing access -- burglary isn't available."
     ),
     "market_mode_forbidden": "**{name}** is in Story mode and has no access to the markets.",
+    "market_passed_out": (
+        "**{name}** has passed out from exhaustion and can't buy or sell right now."
+    ),
+    "blackmarket_passed_out": (
+        "**{name}** has passed out from exhaustion and can't trade right now."
+    ),
     "housing_mode_forbidden": (
         "**{name}** doesn't have access to the housing system in their current RP mode."
     ),
     "npc_interaction_mode_forbidden": "**{name}** is in Story mode and can't interact with NPCs.",
+    # Server-wide NPC interaction kill switch (/staff feature set npc_interaction)
+    "npc_interaction_disabled": "NPC roleplay interaction is currently disabled on this server.",
+    "npc_interaction_staff_only": (
+        "NPC roleplay interaction is currently restricted to staff while this is in beta."
+    ),
+    # Generic per-tab kill switch (/staff feature set tab:<name>) -- shared
+    # by every command whose matching Activity tab can be beta-gated
+    # (hobbies, bulletin, rumors, ...); `{tab}` is the tab's display name.
+    "feature_tab_disabled": "{tab} is currently disabled on this server.",
+    "feature_tab_staff_only": "{tab} is currently restricted to staff while this is in beta.",
     # RP-mode switching & crime toggle (/character mode, /character crime)
     "mode_already_active": "This character is already in {mode} mode.",
     "mode_switch_on_cooldown": (
@@ -188,6 +212,15 @@ STRINGS: dict[str, str] = {
     "mode_switch_declined_dm": (
         "Staff declined **{name}**'s switch to **{mode}** mode: {note}\n"
         "Use `/character mode` to try again."
+    ),
+    "profile_edit_already_pending": (
+        "This character already has a profile edit awaiting staff approval."
+    ),
+    "no_profile_changes": "That's identical to {name}'s current profile -- nothing to submit.",
+    "profile_edit_submitted": ("**{name}**'s profile edit has been submitted for staff approval."),
+    "profile_edit_approved_dm": "Your **{name}**'s profile edit has been approved!",
+    "profile_edit_declined_dm": (
+        "Staff declined **{name}**'s profile edit: {note}\nUse `/profile edit` to try again."
     ),
     "crime_toggle_wrong_mode": "Only Life-mode characters can toggle crime on/off for themselves.",
     "crime_toggle_already_set": "This character's crime setting is already {enabled}.",
@@ -235,6 +268,7 @@ STRINGS: dict[str, str] = {
     "steal_not_here": "**{name}** needs to be at the same location as the mark to try this.",
     "steal_on_cooldown": "**{name}** already tried to steal something this phase of the day.",
     "steal_jailed": "**{name}** is locked up and can't try that.",
+    "steal_passed_out": "**{name}** has passed out from exhaustion and can't try that.",
     "steal_ok": "**{name}** lifts {amount}x {good} off {target}, unnoticed.",
     "steal_miss": "**{name}** comes up empty-handed -- and, as far as they can tell, unnoticed.",
     "steal_alerted_escape": "**{name}** is spotted going for {target}'s pocket -- and bolts clear.",
@@ -245,6 +279,7 @@ STRINGS: dict[str, str] = {
     "steal_game_ready": "**{name}** eyes {target}'s pocket -- go make the lift!",
     "steal_already_tried": "This lift has already been tried!",
     "burgle_jailed": "**{name}** is locked up and can't try that.",
+    "burgle_passed_out": "**{name}** has passed out from exhaustion and can't try that.",
     "burgle_owner_not_found": "No character by that name owns a house here.",
     "burgle_not_a_house": "That property isn't a house.",
     "burgle_wrong_district": "**{name}** needs to be in the house's district to break in.",
@@ -262,6 +297,7 @@ STRINGS: dict[str, str] = {
     # Shipment heists (contraband system: /shipment)
     "shipment_none_here": "There's no shipment sitting here right now.",
     "shipment_jailed": "**{name}** is locked up and can't try that.",
+    "shipment_passed_out": "**{name}** has passed out from exhaustion and can't try that.",
     "shipment_not_here": "**{name}** needs to be at the shipment's location to try this.",
     "shipment_gone": "The peacekeepers already cleared that shipment out.",
     "shipment_ok": "**{name}** slips {amount}x {good} off the shipment before anyone notices.",
@@ -275,7 +311,8 @@ STRINGS: dict[str, str] = {
     "shipment_already_tried": "This shipment has already been tried!",
     "crimelog_header": "**{name}**'s recent crime log:",
     "crimelog_empty": "**{name}** hasn't attempted any crimes yet.",
-    # Housing (buying/renting houses/apartments/inns, fatigue, sleep)
+    # Housing (buying/renting houses/apartments/inns; fatigue now restores
+    # automatically at midnight based on housing status, no /sleep command)
     "housing_not_found": "No property by that id.",
     "housing_nothing_available": "Nothing is available in this district right now.",
     "housing_not_for_sale": "That property isn't for sale.",
@@ -319,21 +356,19 @@ STRINGS: dict[str, str] = {
     "housing_auction_not_found": "No open auction for that property.",
     "housing_bid_too_low": "That bid isn't higher than the current one.",
     "housing_bid_ok": "**{name}** bids {amount} on `#{property_id}`.",
-    "sleep_wrong_phase": "**{name}** can only sleep between the end of the evening shift and "
-    "the start of the morning one.",
-    "sleep_ok": "**{name}** sleeps {ticks} tick(s) and restores {restored} fatigue "
-    "(now {fatigue}/100).",
-    # Sustenance (Simulation mode: /eat, /drink, /entertain -- Vitals tab feature)
+    # Sustenance (Simulation mode: /eat, /drink, /heal, /use, /entertain -- Vitals tab feature)
     "sustenance_mode_forbidden": "**{name}** doesn't need to eat, drink, or entertain "
     "themselves in their current RP mode.",
     "good_not_edible": "**{good}** isn't something {name} can eat.",
     "good_not_drinkable": "**{good}** isn't something {name} can drink.",
     "good_not_healing": "**{good}** isn't something {name} can use to heal.",
+    "good_not_energizing": "**{good}** isn't something {name} can use to perk up.",
     "sustenance_no_inventory": "**{name}** doesn't have any **{good}** to consume.",
     "unknown_game": "**{game}** isn't one of the Vitals tab's entertainment games.",
     "eat_ok": "**{name}** eats some **{good}** and feels better (hunger now {hunger}/100).",
     "drink_ok": "**{name}** drinks some **{good}** (thirst now {thirst}/100).",
     "heal_ok": "**{name}** uses some **{good}** to treat their injuries (health now {health}/100).",
+    "energize_ok": "**{name}** has some **{good}** and perks up (fatigue now {fatigue}/100).",
     "entertain_ok": "**{name}** takes some time to unwind (sanity now {sanity}/100).",
     # NPC engagements (group RP threads with one or more NPCs, plus other players'
     # characters by invitation)
@@ -379,6 +414,97 @@ STRINGS: dict[str, str] = {
     "panem_history_text_required": "The history fact can't be empty.",
     "panem_history_text_too_long": "That history fact is too long (4000 characters max).",
     "panem_history_au_notes_too_long": "Those notes are too long (4000 characters max).",
+    # Hobbies (`panem_shared.hobbies`, `panem_bot.cogs.hobbies`)
+    "hobby_not_found": "That's not a hobby.",
+    "hobby_already_selected": "**{name}** already does **{hobby}**.",
+    "hobby_limit_reached": "A character can only have {limit} hobbies at once -- `/hobby forget` "
+    "one first.",
+    "hobby_not_selected": "**{name}** hasn't picked that hobby.",
+    "hobby_on_cooldown": "Still catching your breath -- try again in a bit.",
+    "hobby_selected": "**{name}** picks up **{hobby}**{tool_note}.",
+    "hobby_tool_note": ", starting with a free {tool}",
+    "hobby_forgotten": "**{name}** sets **{hobby}** aside.",
+    "hobby_not_at_district": "Hobbies are played wherever your character currently is -- you're "
+    "not travelling right now, so this shouldn't happen.",
+    "hobby_session_prompt": "**{name}** readies to {verb}... wait for it...",
+    "hobby_session_ready": "**Now!** Hit the button!",
+    "hobby_session_too_early": "Too eager -- {name} jumped the gun and came up empty.",
+    "hobby_session_too_late": "Too slow -- whatever it was, it got away.",
+    "hobby_session_miss": "{name} tries, but comes up empty this time.",
+    "hobby_session_hit_item": "{name} comes away with **{collectible}**!",
+    "hobby_session_hit_chain": "{name} catches something odd -- not a normal find at all. "
+    "Check `/event mystery` to look into it.",
+    "hobby_level_up": "\n**{name}** is now a {level} at {hobby}!",
+    "hobby_list_empty": "**{name}** hasn't picked any hobbies yet -- `/hobby select`.",
+    # Museum (`panem_shared.museum`, `panem_bot.cogs.museum`)
+    "museum_nothing_to_donate": "**{name}** has nothing undonated to give to the museum.",
+    "museum_donated": "**{name}** donates **{collectible}** to the museum and receives {reward} "
+    "for it. It's part of the collection for good now.",
+    "museum_item_not_found": "That's not one of {name}'s collectibles.",
+    "museum_empty": "**{name}**'s museum is empty so far.",
+    "museum_preset_applied": "**{name}**'s museum is now organized **{preset}**.",
+    "museum_slot_not_found": "That museum piece couldn't be found.",
+    "museum_moved": "Moved to **{wing}**.",
+    "museum_unknown_preset": "Not a valid preset.",
+    # Personal events (`panem_shared.personal_events`, `panem_bot.cogs.events`)
+    "chain_already_investigated": "Already looked into this one.",
+    "chain_no_candidates": "No one around seems like a likely owner right now -- try again later.",
+    "chain_not_investigated": "Investigate it first with `/event mystery`.",
+    "chain_target_gone": "Whoever it belonged to isn't around to ask anymore.",
+    "chain_wrong_district": "The owner lives in District {district_id} -- travel there first.",
+    "chain_none_active": "**{name}** isn't in the middle of anything like that right now.",
+    "chain_mystery_found": "**{name}** found {item_name} ({found_how}). Who does it belong to?",
+    "chain_investigate_result": "A little digging points to **{owner}**. {clue}",
+    "chain_deliver_ok": "**{name}** returns {item_name} to **{npc}**, who's thrilled to have it "
+    "back. (+{money} money, +{reputation} reputation)",
+    # Global events (`panem_shared.global_events`, `panem_bot.cogs.events`)
+    "global_event_not_found": "No event with that name/id.",
+    "global_event_bad_window": "The event must end after it starts.",
+    "global_event_not_active": "That event isn't running right now.",
+    "global_event_wrong_place": "That event is district-only -- you're not in the right one.",
+    "global_event_joined": "**{name}** is in -- play **{hobby}** while **{event}** is running to "
+    "add to your score.",
+    "global_event_created": "Event **{name}** ({hobby}) scheduled.",
+    "global_event_concluded": "**{name}** has concluded. Winner: **{winner}**.",
+    "global_event_no_entries": "Nobody entered **{name}**.",
+    "global_event_leaderboard_empty": "No scores yet.",
+    # Weather (`panem_shared.weather`, `panem_bot.cogs.weather`)
+    "weather_forecast_none": "No forecast on file for your district yet.",
+    "weather_prep_invalid_kind": "Not a weather kind that can be prepared for.",
+    "weather_prep_maxed": "Already as prepared as possible for that.",
+    "weather_prep_insufficient_materials": "Needs {qty} {good} and {money} money on hand.",
+    "weather_prep_ok": "Prepared **{property}** against {kind} (level {level}).",
+    "weather_repair_nothing": "No damage to repair.",
+    "weather_repair_insufficient_money": "Repairing {points} points of damage costs {cost} money.",
+    "weather_repair_ok": "Repaired **{property}** ({points} points, {cost} money).",
+    "weather_no_property": "You don't own or lease a property to prepare/repair.",
+    # Reaction events (`panem_shared.reactions`, `panem_bot.cogs.reactions`)
+    "reaction_none_pending": "Nothing like that is happening for {name} right now.",
+    "reaction_already_answered": "Already decided.",
+    "reaction_archetype": "**{name}** is seen as **{label}** ({score:+.0f}).",
+    # Rumors (`panem_shared.rumors`, `panem_bot.cogs.rumors`)
+    "rumor_not_found": "No rumor with that id.",
+    "rumor_investigated": "{finding} (reliability now {reliability}%)",
+    "rumor_investigate_capped": "This rumor's already been looked into enough -- the findings "
+    "so far stand.",
+    "rumor_list_empty": "No rumors going around in District {district_id} right now.",
+    # Bulletin (`panem_shared.bulletin`, `panem_bot.cogs.bulletin`)
+    "bulletin_entry_not_found": "No bulletin entry with that id.",
+    "bulletin_posted": "Posted to the bulletin.",
+    "bulletin_retracted": "Entry retracted.",
+    "bulletin_not_yours": "You can only retract your own posts.",
+    "bulletin_empty": "Nothing on the board right now.",
+    "bulletin_reminder_set": "You'll get a DM about **{title}**.",
+    "bulletin_reminder_needs_time": "That entry has no scheduled time to remind you ahead of.",
+    "bulletin_interest_marked": "Marked as interested in **{title}**.",
+    "bulletin_interest_unmarked": "No longer marked as interested in **{title}**.",
+    "bulletin_title_required": "A bulletin post needs a title.",
+    "bulletin_image_url_invalid": "That doesn't look like a valid image link (must start with http:// or https://).",
+    "bulletin_moved": "Moved on your own board.",
+    "bulletin_reset": "Your bulletin board is back to the default order.",
+    # Staff: global events (`panem_shared.global_events`, `panem_bot.cogs.staff`)
+    "global_event_cancelled": "**{name}** has been cancelled.",
+    "global_event_already_over": "That event has already finished or been cancelled.",
 }
 
 

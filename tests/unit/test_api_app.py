@@ -11,6 +11,7 @@ from sqlalchemy import select
 
 from panem_api import discord_staff
 from panem_api.app import create_app
+from panem_shared import characters as characters_svc
 from panem_shared import constants, simtime
 from panem_shared.constants import TRANSIT_TICKS
 from panem_shared.content.loader import ContentBundle
@@ -30,6 +31,7 @@ from panem_shared.db.models import (
     Character,
     DistrictState,
     EngagementSettings,
+    ExhaustionSettings,
     Inventory,
     LayerCategory,
     LayerOption,
@@ -55,8 +57,10 @@ from panem_shared.enums import (
     SceneStatus,
     Stance,
 )
+from panem_shared.error_messages import error_message
 from panem_shared.redis_keys import (
     CHARACTER_PENDING_CHANNEL,
+    CHARACTER_PROFILE_EDIT_PENDING_CHANNEL,
     crime_attempt_key,
     crime_interaction_key,
     work_interaction_key,
@@ -145,7 +149,9 @@ def make_stolen_goods() -> dict[str, Good]:
         | set(constants.SHIPMENT_LOOT_GOOD_IDS)
     )
     return {
-        good_id: Good(id=good_id, name=good_id.replace("_", " ").title(), base_price=10.0, category="stolen")
+        good_id: Good(
+            id=good_id, name=good_id.replace("_", " ").title(), base_price=10.0, category="stolen"
+        )
         for good_id in good_ids
     }
 
@@ -304,7 +310,9 @@ async def seed_layer_category(
         option_ids = []
         for option_name in option_names or []:
             option = LayerOption(
-                category_id=category.id, name=option_name, image_path=f"uploads/layers/{option_name}.png"
+                category_id=category.id,
+                name=option_name,
+                image_path=f"uploads/layers/{option_name}.png",
             )
             session.add(option)
             await session.flush()
@@ -516,10 +524,12 @@ def market_app(db_session_factory):
 
 
 def make_content_with_vitals() -> ContentBundle:
-    """`grain` (cookable/bakeable, `hunger_value=15`, `cook_method="oven"`)
-    and `produce` (drinkable, `thirst_value=25`) -- for `/activity/
-    dashboard/vitals` tests. `coal` stays a pure ingredient (no consumption
-    value) so an "owned but not edible/drinkable" good is available too."""
+    """`grain` (cookable/bakeable, `hunger_value=15`, `cook_method="oven"`),
+    `produce` (drinkable, `thirst_value=25`), and `coffee` (drinkable and
+    fatigue-restoring, `thirst_value=10`/`fatigue_value=20`) -- for
+    `/activity/dashboard/vitals` tests. `coal` stays a pure ingredient (no
+    consumption value) so an "owned but not edible/drinkable" good is
+    available too."""
     return ContentBundle(
         districts={0: make_district(0, "The Capitol"), 1: make_district(1, "District 1")},
         goods={
@@ -537,6 +547,14 @@ def make_content_with_vitals() -> ContentBundle:
                 base_price=3.0,
                 category="food",
                 thirst_value=25.0,
+            ),
+            "coffee": Good(
+                id="coffee",
+                name="Coffee",
+                base_price=6.0,
+                category="food",
+                thirst_value=10.0,
+                fatigue_value=20.0,
             ),
             "coal": Good(id="coal", name="Coal", base_price=1.0, category="fuel"),
             "medicine": Good(
@@ -631,7 +649,7 @@ def staff_app(db_session_factory):
         session_factory=db_session_factory,
         discord_guild_id=999,
         discord_token="test-bot-token",
-        staff_role_id=777,
+        staff_role_ids=frozenset({777}),
         log_channel_id=0,
     )
     app.state.fake_redis = redis_client  # type: ignore[attr-defined]
@@ -652,7 +670,7 @@ def staff_market_app(db_session_factory):
         session_factory=db_session_factory,
         discord_guild_id=999,
         discord_token="test-bot-token",
-        staff_role_id=777,
+        staff_role_ids=frozenset({777}),
         log_channel_id=0,
     )
     app.state.fake_redis = redis_client  # type: ignore[attr-defined]
@@ -666,7 +684,7 @@ def _fake_member_response(role_ids: list[int]) -> httpx.Response:
 @pytest.fixture
 def donor_app(db_session_factory):
     """Same shape as `staff_app`, but configured with `donor_role_ids`
-    instead of `staff_role_id` -- for the dashboard theme (color-wheel)
+    instead of `staff_role_ids` -- for the dashboard theme (color-wheel)
     tests. `888` is this fixture's donor role id, mirroring `staff_app`'s
     `777` for the staff role."""
     content = make_content()
@@ -697,7 +715,7 @@ def staff_app_with_uploads(db_session_factory, tmp_path):
         session_factory=db_session_factory,
         discord_guild_id=999,
         discord_token="test-bot-token",
-        staff_role_id=777,
+        staff_role_ids=frozenset({777}),
         log_channel_id=0,
         static_dir=tmp_path,
     )
@@ -823,12 +841,28 @@ class TestActivityConfig:
     def test_returns_empty_client_id_when_unconfigured(self, client: TestClient):
         response = client.get("/activity/config")
         assert response.status_code == 200
-        assert response.json() == {"client_id": ""}
+        assert response.json() == {"client_id": "", "activity_public_url": ""}
 
     def test_returns_configured_client_id(self, oauth_client: TestClient):
         response = oauth_client.get("/activity/config")
         assert response.status_code == 200
-        assert response.json() == {"client_id": "test-client-id"}
+        assert response.json() == {"client_id": "test-client-id", "activity_public_url": ""}
+
+    def test_returns_configured_activity_public_url(self):
+        content = make_content()
+        redis_client = FakeRedis()
+        app = create_app(
+            content=content,
+            redis_client=redis_client,
+            activity_public_url="https://rpg.example.com",
+        )
+        with TestClient(app) as test_client:
+            response = test_client.get("/activity/config")
+        assert response.status_code == 200
+        assert response.json() == {
+            "client_id": "",
+            "activity_public_url": "https://rpg.example.com",
+        }
 
 
 class TestActivityToken:
@@ -1258,7 +1292,9 @@ class TestCrimeAttemptStatus:
         assert 0.0 <= body["difficulty"] <= 1.0
 
     async def test_shipment_status(self, work_app, db_session_factory):
-        char_id = await seed_character(db_session_factory, character_overrides={"location_id": "station"})
+        char_id = await seed_character(
+            db_session_factory, character_overrides={"location_id": "station"}
+        )
         shipment_id = await seed_shipment(db_session_factory)
         redis_client = work_app.state.fake_redis
         redis_client.store[crime_attempt_key("a1")] = json.dumps(
@@ -1283,7 +1319,9 @@ class TestCrimeAttemptStatus:
     async def test_shipment_status_404s_once_the_shipment_is_gone(
         self, work_app, db_session_factory
     ):
-        char_id = await seed_character(db_session_factory, character_overrides={"location_id": "station"})
+        char_id = await seed_character(
+            db_session_factory, character_overrides={"location_id": "station"}
+        )
         redis_client = work_app.state.fake_redis
         redis_client.store[crime_attempt_key("a1")] = json.dumps(
             {
@@ -1616,6 +1654,7 @@ class TestDashboardIdentify:
                 "profile_id": None,
             },
             "theme_profiles": [],
+            "hidden_tabs": [],
         }
 
     async def test_is_staff_true_when_discord_reports_the_staff_role(
@@ -1742,6 +1781,19 @@ class TestDashboardIdentify:
         character = response.json()["characters"][0]
         assert character["jailed_until_tick"] == 500
         assert character["jailed"] is True
+
+    async def test_surfaces_passed_out_until_tick(self, work_app, db_session_factory):
+        await seed_character(
+            db_session_factory,
+            discord_id=42,
+            character_overrides={"passed_out_until_tick": 500},
+        )
+        transport = httpx.ASGITransport(app=work_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post("/activity/dashboard/identify", json={"discord_id": 42})
+        character = response.json()["characters"][0]
+        assert character["passed_out_until_tick"] == 500
+        assert character["passed_out"] is True
 
     async def test_jailed_flag_is_false_once_the_stale_sentence_has_lapsed(
         self, work_app, db_session_factory
@@ -2257,6 +2309,21 @@ class TestDashboardThemeAssignment:
 
 
 class TestDashboardCharacters:
+    # FR-CHR-2: `create_character` now refuses a character with no
+    # `avatar_url` at all, and `create_my_character` verifies an external
+    # one is actually reachable before ever calling it -- every test
+    # below that creates a character needs a non-empty `avatar_url` in
+    # its payload, and this autouse mock keeps that reachability check
+    # from making a real network call (there's no "self_hosted" exemption
+    # here since `work_app` doesn't set `activity_public_url`). Tests that
+    # specifically exercise the avatar requirement itself override this
+    # per-test (`test_create_rejects_missing_avatar_url`, `..._an_unreachable_avatar_url`).
+    @pytest.fixture(autouse=True)
+    def _avatar_url_always_reachable(self, monkeypatch):
+        monkeypatch.setattr(
+            characters_svc, "verify_avatar_url_reachable", AsyncMock(return_value=True)
+        )
+
     async def test_create_503s_when_not_configured(self):
         app = create_app(content=make_content_with_job(), redis_client=FakeRedis())
         transport = httpx.ASGITransport(app=app)
@@ -2270,9 +2337,46 @@ class TestDashboardCharacters:
                     "age": 15,
                     "job_title": "Miner",
                     "shift_phase": "morning",
+                    "avatar_url": "https://example.com/pic.png",
                 },
             )
         assert response.status_code == 503
+
+    async def test_create_rejects_missing_avatar_url(self, work_app):
+        transport = httpx.ASGITransport(app=work_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                "/activity/dashboard/characters",
+                json={
+                    "discord_id": 1,
+                    "district_id": 1,
+                    "name": "Wren",
+                    "age": 15,
+                    "job_title": "Miner",
+                    "shift_phase": "morning",
+                },
+            )
+        assert response.status_code == 400
+
+    async def test_create_rejects_an_unreachable_avatar_url(self, work_app, monkeypatch):
+        monkeypatch.setattr(
+            characters_svc, "verify_avatar_url_reachable", AsyncMock(return_value=False)
+        )
+        transport = httpx.ASGITransport(app=work_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                "/activity/dashboard/characters",
+                json={
+                    "discord_id": 1,
+                    "district_id": 1,
+                    "name": "Wren",
+                    "age": 15,
+                    "job_title": "Miner",
+                    "shift_phase": "morning",
+                    "avatar_url": "https://example.com/dead-link.png",
+                },
+            )
+        assert response.status_code == 400
 
     async def test_create_rejects_an_unknown_district(self, work_app):
         transport = httpx.ASGITransport(app=work_app)
@@ -2286,9 +2390,46 @@ class TestDashboardCharacters:
                     "age": 15,
                     "job_title": "Miner",
                     "shift_phase": "morning",
+                    "avatar_url": "https://example.com/pic.png",
                 },
             )
         assert response.status_code == 400
+
+    async def test_create_rejects_capitol_without_authorization(self, work_app):
+        transport = httpx.ASGITransport(app=work_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                "/activity/dashboard/characters",
+                json={
+                    "discord_id": 1,
+                    "district_id": 0,
+                    "name": "Plutarch",
+                    "age": 45,
+                    "rp_mode": "story",
+                    "avatar_url": "https://example.com/pic.png",
+                },
+            )
+        assert response.status_code == 403
+
+    async def test_create_allows_capitol_once_authorized(self, work_app, db_session_factory):
+        async with db_session_factory() as session, session.begin():
+            user = User(discord_id=1, capitol_authorized_at=dt.datetime.now(dt.UTC))
+            session.add(user)
+        transport = httpx.ASGITransport(app=work_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                "/activity/dashboard/characters",
+                json={
+                    "discord_id": 1,
+                    "district_id": 0,
+                    "name": "Plutarch",
+                    "age": 45,
+                    "rp_mode": "story",
+                    "avatar_url": "https://example.com/pic.png",
+                },
+            )
+        assert response.status_code == 200
+        assert response.json()["district_id"] == 0
 
     async def test_create_rejects_an_invalid_shift_phase(self, work_app):
         transport = httpx.ASGITransport(app=work_app)
@@ -2302,6 +2443,7 @@ class TestDashboardCharacters:
                     "age": 15,
                     "job_title": "Miner",
                     "shift_phase": "midnight",
+                    "avatar_url": "https://example.com/pic.png",
                 },
             )
         assert response.status_code == 400
@@ -2319,6 +2461,7 @@ class TestDashboardCharacters:
                     "job_title": "Miner",
                     "shift_phase": "morning",
                     "rp_mode": "not-a-real-mode",
+                    "avatar_url": "https://example.com/pic.png",
                 },
             )
         assert response.status_code == 400
@@ -2334,6 +2477,7 @@ class TestDashboardCharacters:
                     "name": "Wren",
                     "age": 15,
                     "rp_mode": "story",
+                    "avatar_url": "https://example.com/pic.png",
                 },
             )
         assert response.status_code == 200
@@ -2356,6 +2500,7 @@ class TestDashboardCharacters:
                     "age": 15,
                     "job_title": "Miner",
                     "shift_phase": "morning",
+                    "avatar_url": "https://example.com/pic.png",
                 },
             )
         assert response.status_code == 200
@@ -2379,6 +2524,7 @@ class TestDashboardCharacters:
                     "age": 15,
                     "job_title": "Miner",
                     "shift_phase": "morning",
+                    "avatar_url": "https://example.com/pic.png",
                 },
             )
         assert response.status_code == 400
@@ -2545,10 +2691,41 @@ class TestDashboardCharacters:
             )
         assert response.status_code == 400
 
+    async def test_standalone_avatar_upload_saves_the_file_and_returns_url(
+        self, work_app_with_avatar_uploads, tmp_path
+    ):
+        transport = httpx.ASGITransport(app=work_app_with_avatar_uploads)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                "/activity/dashboard/characters/avatar-upload",
+                data={"discord_id": "5"},
+                files={"file": ("portrait.png", b"fake-png-bytes", "image/png")},
+            )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["avatar_url"].startswith("https://example.com/uploads/avatars/")
+        saved_path = tmp_path / body["avatar_url"].removeprefix("https://example.com/")
+        assert saved_path.exists()
+        assert saved_path.read_bytes() == b"fake-png-bytes"
+
+    async def test_standalone_avatar_upload_refused_when_no_public_url_is_configured(
+        self, work_app
+    ):
+        transport = httpx.ASGITransport(app=work_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                "/activity/dashboard/characters/avatar-upload",
+                data={"discord_id": "5"},
+                files={"file": ("portrait.png", b"fake-png-bytes", "image/png")},
+            )
+        assert response.status_code == 400
+
     async def test_create_stores_a_valid_appearance_layers_submission(
         self, work_app, db_session_factory
     ):
-        category_id, option_ids = await seed_layer_category(db_session_factory, option_names=["Braid"])
+        category_id, option_ids = await seed_layer_category(
+            db_session_factory, option_names=["Braid"]
+        )
         option_id = option_ids[0]
         transport = httpx.ASGITransport(app=work_app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -2561,6 +2738,7 @@ class TestDashboardCharacters:
                     "age": 15,
                     "job_title": "Miner",
                     "shift_phase": "morning",
+                    "avatar_url": "https://example.com/pic.png",
                     "appearance_layers": {str(category_id): option_id},
                 },
             )
@@ -2581,6 +2759,7 @@ class TestDashboardCharacters:
                     "age": 15,
                     "job_title": "Baker",
                     "shift_phase": "morning",
+                    "avatar_url": "https://example.com/pic.png",
                 },
             )
         assert response.status_code == 200
@@ -2598,6 +2777,7 @@ class TestDashboardCharacters:
                     "age": 15,
                     "job_title": "Baker",
                     "shift_phase": "morning",
+                    "avatar_url": "https://example.com/pic.png",
                     "appearance_layers": {"999": 999},
                 },
             )
@@ -2639,7 +2819,9 @@ class TestDashboardCharacters:
 
     async def test_update_sets_appearance_layers(self, work_app, db_session_factory):
         char_id = await seed_character(db_session_factory, discord_id=5)
-        category_id, option_ids = await seed_layer_category(db_session_factory, option_names=["Braid"])
+        category_id, option_ids = await seed_layer_category(
+            db_session_factory, option_names=["Braid"]
+        )
         option_id = option_ids[0]
         transport = httpx.ASGITransport(app=work_app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -2654,7 +2836,9 @@ class TestDashboardCharacters:
         self, work_app, db_session_factory
     ):
         char_id = await seed_character(db_session_factory, discord_id=5)
-        category_id, option_ids = await seed_layer_category(db_session_factory, option_names=["Braid"])
+        category_id, option_ids = await seed_layer_category(
+            db_session_factory, option_names=["Braid"]
+        )
         option_id = option_ids[0]
         transport = httpx.ASGITransport(app=work_app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -2675,7 +2859,9 @@ class TestDashboardCharacters:
     async def test_layer_catalog_lists_categories_in_z_index_order(
         self, work_app, db_session_factory
     ):
-        await seed_layer_category(db_session_factory, name="Hair", z_index=5, option_names=["Braid"])
+        await seed_layer_category(
+            db_session_factory, name="Hair", z_index=5, option_names=["Braid"]
+        )
         await seed_layer_category(db_session_factory, name="Base", z_index=0, option_names=["Tan"])
         transport = httpx.ASGITransport(app=work_app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -3297,7 +3483,25 @@ class TestDashboardWork:
                 f"/activity/dashboard/work/{char_id}/start", json={"discord_id": 5}
             )
         assert response.status_code == 400
-        assert response.json()["detail"] == "work_jailed"
+        assert response.json()["detail"] == error_message("work_jailed")
+
+    async def test_start_refuses_while_passed_out(self, work_app, db_session_factory):
+        char_id = await seed_character(
+            db_session_factory,
+            discord_id=5,
+            character_overrides={
+                "job_title": "Miner",
+                "shift_phase": "morning",
+                "passed_out_until_tick": 1_000_000,
+            },
+        )
+        transport = httpx.ASGITransport(app=work_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                f"/activity/dashboard/work/{char_id}/start", json={"discord_id": 5}
+            )
+        assert response.status_code == 400
+        assert response.json()["detail"] == error_message("work_passed_out")
 
     async def test_start_refuses_with_no_open_shift_and_no_gamemaker_position(
         self, work_app, db_session_factory
@@ -3528,7 +3732,7 @@ class TestDashboardBlackMarket:
                 json={"discord_id": 5, "good_id": "contraband", "qty": 1},
             )
         assert response.status_code == 400
-        assert response.json()["detail"] == "blackmarket_not_trusted"
+        assert response.json()["detail"] == error_message("blackmarket_not_trusted")
 
     async def test_buy_refuses_away_from_the_outskirts(self, market_app, db_session_factory):
         char_id = await seed_character(
@@ -3558,7 +3762,7 @@ class TestDashboardBlackMarket:
                 json={"discord_id": 5, "good_id": "contraband", "qty": 1},
             )
         assert response.status_code == 400
-        assert response.json()["detail"] == "blackmarket_not_at_market"
+        assert response.json()["detail"] == error_message("blackmarket_not_at_market")
 
     async def test_buy_succeeds_when_trusted(self, market_app, db_session_factory):
         char_id = await seed_character(
@@ -3647,7 +3851,7 @@ class TestDashboardTravel:
                 json={"discord_id": 42, "location_id": "station"},
             )
         assert response.status_code == 400
-        assert response.json()["detail"] == "travel_jailed"
+        assert response.json()["detail"] == error_message("travel_jailed")
 
     async def test_district_travel_home_is_free(self, travel_app, db_session_factory):
         """Traveling back to a character's home district never needs
@@ -3980,9 +4184,7 @@ class TestDashboardResidentsBlackMarketReveal:
         resident = response.json()["residents"][0]
         assert resident["is_black_market_contact"] is False
 
-    async def test_list_reveals_it_once_the_player_is_trusted(
-        self, market_app, db_session_factory
-    ):
+    async def test_list_reveals_it_once_the_player_is_trusted(self, market_app, db_session_factory):
         char_id = await seed_character(db_session_factory, discord_id=42)
         await seed_npc(db_session_factory, id="fence", name="Sal")
         async with db_session_factory() as session, session.begin():
@@ -4201,7 +4403,7 @@ class TestDashboardRpMode:
                 json={"discord_id": 5, "new_mode": "life"},
             )
         assert response.status_code == 400
-        assert response.json()["detail"] == "mode_switch_on_cooldown"
+        assert response.json()["detail"] == error_message("mode_switch_on_cooldown")
 
     async def test_crime_toggle_flips_and_stamps(self, work_app, db_session_factory):
         char_id = await seed_character(
@@ -4229,7 +4431,7 @@ class TestDashboardRpMode:
                 json={"discord_id": 5, "enabled": False},
             )
         assert response.status_code == 400
-        assert response.json()["detail"] == "crime_toggle_wrong_mode"
+        assert response.json()["detail"] == error_message("crime_toggle_wrong_mode")
 
     async def test_crime_toggle_refuses_within_the_cooldown_window(
         self, work_app, db_session_factory
@@ -4249,7 +4451,7 @@ class TestDashboardRpMode:
                 json={"discord_id": 5, "enabled": False},
             )
         assert response.status_code == 400
-        assert response.json()["detail"] == "crime_toggle_on_cooldown"
+        assert response.json()["detail"] == error_message("crime_toggle_on_cooldown")
 
     async def test_status_reports_has_job_info(self, work_app, db_session_factory):
         char_id = await seed_character(
@@ -4324,6 +4526,148 @@ class TestSwitchNeedingJobInfo:
         body = response.json()
         assert body["mode"] == "story"
         assert body["pending_mode"] is None
+
+
+class TestDashboardProfileEdit:
+    """`POST /activity/dashboard/characters/{id}/request-edit` -- the
+    Activity's own profile-edit form. Mirrors `/profile edit`'s own
+    staging (`panem_shared.profile_edits`), so most of the field-level
+    validation is already covered by `test_profile_edits.py`; these just
+    check the endpoint's own plumbing (ownership, approval-gating, the
+    avatar reachability check, publishing for the bot to announce)."""
+
+    async def test_stages_without_applying_and_publishes_for_announcement(
+        self, work_app, db_session_factory
+    ):
+        char_id = await seed_character(
+            db_session_factory,
+            discord_id=5,
+            character_overrides={
+                "appearance": "Braided hair.",
+                "backstory": "Hunts in the woods.",
+                "avatar_url": "https://example.com/katniss.png",
+            },
+        )
+        transport = httpx.ASGITransport(app=work_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                f"/activity/dashboard/characters/{char_id}/request-edit",
+                json={
+                    "discord_id": 5,
+                    "name": "Wren",
+                    "age": 20,
+                    "backstory": "A new backstory entirely.",
+                    "avatar_url": "https://example.com/katniss.png",
+                },
+            )
+        assert response.status_code == 200
+        body = response.json()
+        # Nothing applies live -- the response still reflects the old backstory.
+        assert body["backstory"] == "Hunts in the woods."
+        async with db_session_factory() as session:
+            character = await session.get(Character, char_id)
+            assert character.pending_profile_backstory == "A new backstory entirely."
+        assert work_app.state.fake_redis.published == [
+            (CHARACTER_PROFILE_EDIT_PENDING_CHANNEL, str(char_id))
+        ]
+
+    async def test_refuses_when_not_yet_approved(self, work_app, db_session_factory):
+        char_id = await seed_character(
+            db_session_factory,
+            discord_id=5,
+            character_overrides={
+                "status": CharacterStatus.PENDING.value,
+                "avatar_url": "https://example.com/katniss.png",
+            },
+        )
+        transport = httpx.ASGITransport(app=work_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                f"/activity/dashboard/characters/{char_id}/request-edit",
+                json={
+                    "discord_id": 5,
+                    "name": "Wren",
+                    "age": 20,
+                    "backstory": "A new backstory.",
+                    "avatar_url": "https://example.com/katniss.png",
+                },
+            )
+        assert response.status_code == 400
+
+    async def test_refuses_a_second_edit_while_one_is_already_pending(
+        self, work_app, db_session_factory
+    ):
+        char_id = await seed_character(
+            db_session_factory,
+            discord_id=5,
+            character_overrides={
+                "avatar_url": "https://example.com/katniss.png",
+                "pending_profile_name": "Wren",
+            },
+        )
+        transport = httpx.ASGITransport(app=work_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                f"/activity/dashboard/characters/{char_id}/request-edit",
+                json={
+                    "discord_id": 5,
+                    "name": "Wren",
+                    "age": 20,
+                    "backstory": "Yet another backstory.",
+                    "avatar_url": "https://example.com/katniss.png",
+                },
+            )
+        assert response.status_code == 400
+
+    async def test_unchanged_avatar_url_skips_the_reachability_check(
+        self, work_app, db_session_factory
+    ):
+        char_id = await seed_character(
+            db_session_factory,
+            discord_id=5,
+            character_overrides={"avatar_url": "https://example.com/katniss.png"},
+        )
+        transport = httpx.ASGITransport(app=work_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # No mock for `verify_avatar_url_reachable` -- a real network
+            # call to example.com would fail this test if the endpoint
+            # didn't correctly skip it for an unchanged avatar_url.
+            response = await client.post(
+                f"/activity/dashboard/characters/{char_id}/request-edit",
+                json={
+                    "discord_id": 5,
+                    "name": "Wren",
+                    "age": 20,
+                    "backstory": "A new backstory.",
+                    "avatar_url": "https://example.com/katniss.png",
+                },
+            )
+        assert response.status_code == 200
+
+    async def test_refuses_an_unreachable_new_avatar_url(
+        self, work_app, db_session_factory, monkeypatch
+    ):
+        char_id = await seed_character(
+            db_session_factory,
+            discord_id=5,
+            character_overrides={"avatar_url": "https://example.com/katniss.png"},
+        )
+        monkeypatch.setattr(
+            characters_svc, "verify_avatar_url_reachable", AsyncMock(return_value=False)
+        )
+        transport = httpx.ASGITransport(app=work_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                f"/activity/dashboard/characters/{char_id}/request-edit",
+                json={
+                    "discord_id": 5,
+                    "name": "Wren",
+                    "age": 20,
+                    "backstory": "A new backstory.",
+                    "avatar_url": "https://example.com/dead-link.png",
+                },
+            )
+        assert response.status_code == 400
 
 
 class TestDashboardHousing:
@@ -4549,22 +4893,6 @@ class TestDashboardHousing:
             )
         assert response.status_code == 400
 
-    async def test_sleep_restores_fatigue_at_night(self, housing_app, db_session_factory):
-        char_id = await seed_character(
-            db_session_factory, discord_id=42, character_overrides={"fatigue": 0.0}
-        )
-        transport = httpx.ASGITransport(app=housing_app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            response = await client.post(
-                f"/activity/dashboard/housing/{char_id}/sleep", json={"discord_id": 42}
-            )
-        assert response.status_code == 200
-        body = response.json()
-        assert body["restored"] > 0
-        async with db_session_factory() as session:
-            character = await session.get(Character, char_id)
-            assert character.fatigue == body["fatigue"]
-
     async def test_inn_stay_happy_path(self, housing_app, db_session_factory):
         char_id = await seed_character(
             db_session_factory, discord_id=42, character_overrides={"money": 200}
@@ -4583,6 +4911,7 @@ class TestDashboardHousing:
         async with db_session_factory() as session:
             character = await session.get(Character, char_id)
             assert character.money == 180
+            assert character.last_inn_stay_tick is not None
 
 
 async def give_inventory(session_factory, character_id: int, good_id: str, qty: int) -> None:
@@ -4605,6 +4934,7 @@ class TestDashboardVitals:
         await give_inventory(db_session_factory, char_id, "grain", 2)
         await give_inventory(db_session_factory, char_id, "produce", 1)
         await give_inventory(db_session_factory, char_id, "medicine", 1)
+        await give_inventory(db_session_factory, char_id, "coffee", 1)
         await give_inventory(db_session_factory, char_id, "coal", 3)
         transport = httpx.ASGITransport(app=vitals_app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -4615,10 +4945,11 @@ class TestDashboardVitals:
         body = response.json()
         assert [g["good_id"] for g in body["edible"]] == ["grain"]
         assert body["edible"][0]["cook_method"] == "oven"
-        assert [g["good_id"] for g in body["drinkable"]] == ["produce"]
+        assert sorted(g["good_id"] for g in body["drinkable"]) == ["coffee", "produce"]
         assert [g["good_id"] for g in body["healable"]] == ["medicine"]
         assert body["healable"][0]["heal_value"] == 30.0
-        assert body["has_bed"] is False
+        assert [g["good_id"] for g in body["fatigueable"]] == ["coffee"]
+        assert body["fatigueable"][0]["fatigue_value"] == 20.0
         assert len(body["entertainment"]) == 6
         assert {g["game_id"] for g in body["entertainment"]} == {
             "minesweeper",
@@ -4629,9 +4960,7 @@ class TestDashboardVitals:
             "solitaire",
         }
 
-    async def test_eat_consumes_inventory_and_relieves_hunger(
-        self, vitals_app, db_session_factory
-    ):
+    async def test_eat_consumes_inventory_and_relieves_hunger(self, vitals_app, db_session_factory):
         char_id = await seed_character(
             db_session_factory, discord_id=5, character_overrides={"hunger": 50.0}
         )
@@ -4708,7 +5037,9 @@ class TestDashboardVitals:
         body = response.json()
         assert body["health"] == 80.0
         async with db_session_factory() as session:
-            row = await session.get(Inventory, (OwnerKind.CHARACTER.value, str(char_id), "medicine"))
+            row = await session.get(
+                Inventory, (OwnerKind.CHARACTER.value, str(char_id), "medicine")
+            )
             assert row.qty == 1
 
     async def test_heal_refuses_without_inventory(self, vitals_app, db_session_factory):
@@ -4728,6 +5059,37 @@ class TestDashboardVitals:
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             response = await client.post(
                 f"/activity/dashboard/vitals/{char_id}/heal",
+                json={"discord_id": 5, "good_id": "coal"},
+            )
+        assert response.status_code == 400
+
+    async def test_energize_consumes_inventory_and_restores_fatigue(
+        self, vitals_app, db_session_factory
+    ):
+        char_id = await seed_character(
+            db_session_factory, discord_id=5, character_overrides={"fatigue": 50.0}
+        )
+        await give_inventory(db_session_factory, char_id, "coffee", 2)
+        transport = httpx.ASGITransport(app=vitals_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                f"/activity/dashboard/vitals/{char_id}/energize",
+                json={"discord_id": 5, "good_id": "coffee"},
+            )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["fatigue"] == 70.0
+        async with db_session_factory() as session:
+            row = await session.get(Inventory, (OwnerKind.CHARACTER.value, str(char_id), "coffee"))
+            assert row.qty == 1
+
+    async def test_energize_refuses_a_non_energizing_good(self, vitals_app, db_session_factory):
+        char_id = await seed_character(db_session_factory, discord_id=5)
+        await give_inventory(db_session_factory, char_id, "coal", 1)
+        transport = httpx.ASGITransport(app=vitals_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                f"/activity/dashboard/vitals/{char_id}/energize",
                 json={"discord_id": 5, "good_id": "coal"},
             )
         assert response.status_code == 400
@@ -4779,7 +5141,7 @@ class TestDashboardStaff:
                     json={"discord_id": 42, "character_name": "Wren", "ticks": 50},
                 )
         assert response.status_code == 403
-        assert response.json()["detail"] == "staff_only"
+        assert response.json()["detail"] == error_message("staff_only")
 
     async def test_jail_fails_closed_when_the_discord_lookup_errors(
         self, staff_app, db_session_factory
@@ -4837,9 +5199,7 @@ class TestDashboardStaff:
             "reason": "brawling",
         }
 
-    async def test_jail_applied_ticks_includes_the_prior_bonus(
-        self, staff_app, db_session_factory
-    ):
+    async def test_jail_applied_ticks_includes_the_prior_bonus(self, staff_app, db_session_factory):
         # Regression test: a staff member entered ticks=25 and the response
         # said "jailed for 43 ticks", which read like a bug but is
         # `commit_to_jail`'s existing priors scaling (`jail_count *
@@ -4880,7 +5240,7 @@ class TestDashboardStaff:
                     json={"discord_id": 42, "character_name": "Nobody", "ticks": 50},
                 )
         assert response.status_code == 404
-        assert response.json()["detail"] == "character_not_found"
+        assert response.json()["detail"] == error_message("character_not_found")
 
     async def test_jail_refuses_a_non_positive_tick_count(self, staff_app, db_session_factory):
         await seed_character(db_session_factory, character_overrides={"name": "Wren"})
@@ -4894,7 +5254,7 @@ class TestDashboardStaff:
                     json={"discord_id": 42, "character_name": "Wren", "ticks": 0},
                 )
         assert response.status_code == 400
-        assert response.json()["detail"] == "invalid_ticks"
+        assert response.json()["detail"] == error_message("invalid_ticks")
 
     async def test_post_staff_log_posts_to_the_configured_channel(self):
         # Exercised directly rather than through the `/staff/jail` route:
@@ -4910,17 +5270,26 @@ class TestDashboardStaff:
             httpx.AsyncClient, "post", AsyncMock(return_value=fake_response)
         ) as mock_post:
             await discord_staff.post_staff_log(
-                channel_id=555, bot_token="test-bot-token", content="**Staff action:** ... `Wren`"
+                channel_id=555,
+                bot_token="test-bot-token",
+                action="jail",
+                staff_discord_id=42,
+                target="7",
+                target_label="**Wren**",
             )
         mock_post.assert_awaited_once()
         args, kwargs = mock_post.call_args
         assert args[0] == f"{discord_staff.DISCORD_API_BASE}/channels/555/messages"
         assert kwargs["headers"]["Authorization"] == "Bot test-bot-token"
-        assert "Wren" in kwargs["json"]["content"]
+        embed = kwargs["json"]["embeds"][0]
+        assert embed["title"] == "Staff Action: Jail"
+        assert any(field["value"] == "**Wren**" for field in embed["fields"])
 
     async def test_post_staff_log_is_a_noop_without_a_channel_or_token(self):
         with patch.object(httpx.AsyncClient, "post", AsyncMock()) as mock_post:
-            await discord_staff.post_staff_log(channel_id=0, bot_token="", content="ignored")
+            await discord_staff.post_staff_log(
+                channel_id=0, bot_token="", action="jail", staff_discord_id=42, target="7"
+            )
         mock_post.assert_not_awaited()
 
     async def test_post_staff_log_swallows_a_failed_request(self):
@@ -4928,7 +5297,11 @@ class TestDashboardStaff:
             httpx.AsyncClient, "post", AsyncMock(side_effect=httpx.ConnectError("boom"))
         ):
             await discord_staff.post_staff_log(
-                channel_id=555, bot_token="test-bot-token", content="ignored"
+                channel_id=555,
+                bot_token="test-bot-token",
+                action="jail",
+                staff_discord_id=42,
+                target="7",
             )  # no raise
 
 
@@ -4972,10 +5345,14 @@ class TestDashboardStaffExtras:
             character = await session.get(Character, char_id)
             assert character.money == 150
             actions = (
-                await session.execute(
-                    select(StaffAction).where(StaffAction.action == "give_money")
+                (
+                    await session.execute(
+                        select(StaffAction).where(StaffAction.action == "give_money")
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
         assert len(actions) == 1 and actions[0].payload == {"amount": 50}
 
     async def test_give_money_never_takes_a_character_below_zero(
@@ -5101,9 +5478,7 @@ class TestDashboardStaffExtras:
             assert character.shift_phase == DayPhase.MORNING.value
             assert character.job_is_illicit is False
 
-    async def test_give_mastery_sets_shifts_completed_directly(
-        self, staff_app, db_session_factory
-    ):
+    async def test_give_mastery_sets_shifts_completed_directly(self, staff_app, db_session_factory):
         char_id = await seed_character(db_session_factory, character_overrides={"name": "Wren"})
         with patch.object(
             httpx.AsyncClient, "get", AsyncMock(return_value=_fake_member_response([777]))
@@ -5130,7 +5505,11 @@ class TestDashboardStaffExtras:
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
                 response = await client.post(
                     "/activity/dashboard/staff/give/mastery",
-                    json={"discord_id": 42, "character_name": "Wren", "level": JobLevel.EXPERT.value},
+                    json={
+                        "discord_id": 42,
+                        "character_name": "Wren",
+                        "level": JobLevel.EXPERT.value,
+                    },
                 )
         assert response.status_code == 200
         assert response.json()["level"] == JobLevel.EXPERT.value
@@ -5160,7 +5539,11 @@ class TestDashboardStaffExtras:
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
                 response = await client.post(
                     "/activity/dashboard/staff/character/kill",
-                    json={"discord_id": 42, "character_name": "Wren", "reason": "Fell in the arena"},
+                    json={
+                        "discord_id": 42,
+                        "character_name": "Wren",
+                        "reason": "Fell in the arena",
+                    },
                 )
         assert response.status_code == 200
         async with db_session_factory() as session:
@@ -5184,8 +5567,10 @@ class TestDashboardStaffExtras:
         assert response.status_code == 200
         async with db_session_factory() as session:
             actions = (
-                await session.execute(select(StaffAction).where(StaffAction.action == "note"))
-            ).scalars().all()
+                (await session.execute(select(StaffAction).where(StaffAction.action == "note")))
+                .scalars()
+                .all()
+            )
         assert len(actions) == 1
         assert actions[0].target == str(char_id)
         assert actions[0].payload == {"text": "Watching this one."}
@@ -5246,10 +5631,29 @@ class TestDashboardStaffExtras:
         assert set_resp.status_code == 200 and set_resp.json()["limit"] == 7
         assert reset_resp.status_code == 200 and reset_resp.json()["limit"] is None
         async with db_session_factory() as session:
-            user = (
-                await session.execute(select(User).where(User.discord_id == 99))
-            ).scalar_one()
+            user = (await session.execute(select(User).where(User.discord_id == 99))).scalar_one()
             assert user.max_characters_override is None
+
+    async def test_capitol_authorization_set_and_revoke(self, staff_app, db_session_factory):
+        await seed_character(db_session_factory, discord_id=99)
+        with patch.object(
+            httpx.AsyncClient, "get", AsyncMock(return_value=_fake_member_response([777]))
+        ):
+            transport = httpx.ASGITransport(app=staff_app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                set_resp = await client.post(
+                    "/activity/dashboard/staff/capitol-authorization",
+                    json={"discord_id": 42, "target_discord_id": 99, "authorized": True},
+                )
+                revoke_resp = await client.post(
+                    "/activity/dashboard/staff/capitol-authorization",
+                    json={"discord_id": 42, "target_discord_id": 99, "authorized": False},
+                )
+        assert set_resp.status_code == 200 and set_resp.json()["authorized"] is True
+        assert revoke_resp.status_code == 200 and revoke_resp.json()["authorized"] is False
+        async with db_session_factory() as session:
+            user = (await session.execute(select(User).where(User.discord_id == 99))).scalar_one()
+            assert user.capitol_authorized_at is None
 
     async def test_ban_sets_banned_at(self, staff_app, db_session_factory):
         with patch.object(
@@ -5310,6 +5714,42 @@ class TestDashboardStaffExtras:
         async with db_session_factory() as session:
             settings_row = await session.get(EngagementSettings, 1)
             assert settings_row.idle_timeout_minutes == 30
+
+    async def test_exhaustion_duration_creates_then_updates_the_singleton_row(
+        self, staff_app, db_session_factory
+    ):
+        with patch.object(
+            httpx.AsyncClient, "get", AsyncMock(return_value=_fake_member_response([777]))
+        ):
+            transport = httpx.ASGITransport(app=staff_app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                first = await client.post(
+                    "/activity/dashboard/staff/exhaustion/duration",
+                    json={"discord_id": 42, "ticks": 6},
+                )
+                second = await client.post(
+                    "/activity/dashboard/staff/exhaustion/duration",
+                    json={"discord_id": 42, "ticks": 18},
+                )
+        assert first.status_code == 200 and first.json()["ticks"] == 6
+        assert second.status_code == 200 and second.json()["ticks"] == 18
+        async with db_session_factory() as session:
+            settings_row = await session.get(ExhaustionSettings, 1)
+            assert settings_row.passed_out_ticks == 18
+
+    async def test_exhaustion_duration_refuses_a_non_positive_value(
+        self, staff_app, db_session_factory
+    ):
+        with patch.object(
+            httpx.AsyncClient, "get", AsyncMock(return_value=_fake_member_response([777]))
+        ):
+            transport = httpx.ASGITransport(app=staff_app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                response = await client.post(
+                    "/activity/dashboard/staff/exhaustion/duration",
+                    json={"discord_id": 42, "ticks": 0},
+                )
+        assert response.status_code == 400
 
     async def test_district_state_view_and_crackdown(self, staff_app, db_session_factory):
         async with db_session_factory() as session, session.begin():
@@ -5458,9 +5898,7 @@ class TestDashboardStaffMarket:
         assert body["good_name"] == "Grain"
         assert body["new_supply"] == 10.0
 
-    async def test_add_stock_tops_up_existing_supply(
-        self, staff_market_app, db_session_factory
-    ):
+    async def test_add_stock_tops_up_existing_supply(self, staff_market_app, db_session_factory):
         async with db_session_factory() as session, session.begin():
             session.add(MarketPrice(district_id=1, good_id="grain", price=2.0, supply=5.0, tick=0))
         with patch.object(
@@ -5486,7 +5924,7 @@ class TestDashboardStaffMarket:
                     json={"discord_id": 42, "district_id": 1, "good_id": "nonexistent", "qty": 1},
                 )
         assert response.status_code == 404
-        assert response.json()["detail"] == "staff_good_not_found"
+        assert response.json()["detail"] == error_message("staff_good_not_found")
 
     async def test_add_stock_rejects_a_non_positive_qty(self, staff_market_app):
         with patch.object(
@@ -5499,7 +5937,7 @@ class TestDashboardStaffMarket:
                     json={"discord_id": 42, "district_id": 1, "good_id": "grain", "qty": 0},
                 )
         assert response.status_code == 400
-        assert response.json()["detail"] == "market_stock_qty_must_be_positive"
+        assert response.json()["detail"] == error_message("market_stock_qty_must_be_positive")
 
 
 class TestDashboardStaffLayers:
@@ -5584,7 +6022,9 @@ class TestDashboardStaffLayers:
         # has something real to unlink.
         async with db_session_factory() as session, session.begin():
             option = (
-                await session.execute(select(LayerOption).where(LayerOption.category_id == category_id))
+                await session.execute(
+                    select(LayerOption).where(LayerOption.category_id == category_id)
+                )
             ).scalar_one()
             option.image_path = "uploads/layers/existing.png"
 
@@ -5699,7 +6139,7 @@ class TestDashboardPanemHistory:
                     "/activity/dashboard/history/panem-history", params={"discord_id": 42}
                 )
         assert response.status_code == 403
-        assert response.json()["detail"] == "staff_only"
+        assert response.json()["detail"] == error_message("staff_only")
 
     async def test_create_then_list_round_trips(self, staff_app):
         with patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)):
@@ -5736,7 +6176,7 @@ class TestDashboardPanemHistory:
                     json={"discord_id": 42, "keywords": ["  "], "text": "Some fact."},
                 )
         assert response.status_code == 400
-        assert response.json()["detail"] == "panem_history_needs_a_keyword"
+        assert response.json()["detail"] == error_message("panem_history_needs_a_keyword")
 
     async def test_delete_removes_the_entry(self, staff_app):
         with patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)):
@@ -6052,15 +6492,13 @@ class TestDashboardPay:
                 json={"discord_id": 5, "target": "Mark", "amount": 10},
             )
         assert response.status_code == 400
-        assert response.json()["detail"] == "pay_mode_forbidden"
+        assert response.json()["detail"] == error_message("pay_mode_forbidden")
 
     async def test_refuses_insufficient_money(self, work_app, db_session_factory):
         sender_id = await seed_character(
             db_session_factory, discord_id=5, character_overrides={"money": 0}
         )
-        await seed_character(
-            db_session_factory, discord_id=6, character_overrides={"name": "Mark"}
-        )
+        await seed_character(db_session_factory, discord_id=6, character_overrides={"name": "Mark"})
         transport = httpx.ASGITransport(app=work_app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             response = await client.post(
@@ -6068,7 +6506,7 @@ class TestDashboardPay:
                 json={"discord_id": 5, "target": "Mark", "amount": 10},
             )
         assert response.status_code == 400
-        assert response.json()["detail"] == "pay_insufficient_money"
+        assert response.json()["detail"] == error_message("pay_insufficient_money")
 
 
 class TestDashboardTrade:
@@ -6149,9 +6587,7 @@ class TestDashboardTrade:
         initiator_id = await seed_character(
             db_session_factory, discord_id=5, character_overrides={"rp_mode": "story"}
         )
-        await seed_character(
-            db_session_factory, discord_id=6, character_overrides={"name": "Mark"}
-        )
+        await seed_character(db_session_factory, discord_id=6, character_overrides={"name": "Mark"})
         transport = httpx.ASGITransport(app=work_app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             response = await client.post(
@@ -6159,7 +6595,7 @@ class TestDashboardTrade:
                 json={"discord_id": 5, "target": "Mark", "give_money": 10},
             )
         assert response.status_code == 400
-        assert response.json()["detail"] == "trade_mode_forbidden"
+        assert response.json()["detail"] == error_message("trade_mode_forbidden")
 
     async def test_decline_leaves_money_and_goods_untouched(self, work_app, db_session_factory):
         initiator_id = await seed_character(
@@ -6266,11 +6702,9 @@ class TestDashboardTrade:
                 json={"discord_id": 6},
             )
         assert accept_response.status_code == 400
-        assert accept_response.json()["detail"] == "trade_insufficient_inventory"
+        assert accept_response.json()["detail"] == error_message("trade_insufficient_inventory")
         async with db_session_factory() as session:
-            trade = (
-                await session.execute(select(Trade).where(Trade.id == trade_id))
-            ).scalar_one()
+            trade = (await session.execute(select(Trade).where(Trade.id == trade_id))).scalar_one()
             assert trade.status == "pending"
 
     async def test_staff_ambient_routes_mount_under_staff_prefix(
@@ -6285,7 +6719,13 @@ class TestDashboardTrade:
                 assert isinstance(r_list.json(), list)
 
                 # POST upload staff ambient
-                files = {"file": ("ambient.mp3", b"ID3\x03\x00\x00\x00\x00\x00#ambient data", "audio/mpeg")}
+                files = {
+                    "file": (
+                        "ambient.mp3",
+                        b"ID3\x03\x00\x00\x00\x00\x00#ambient data",
+                        "audio/mpeg",
+                    )
+                }
                 data = {
                     "discord_id": "123",
                     "title": "District 12 Anthem",
@@ -6311,7 +6751,6 @@ class TestDashboardTrade:
                 )
                 assert r_delete.status_code == 200
                 assert r_delete.json() == {"deleted": True}
-
 
 def _guild_member(discord_id: int, username: str, *, nick: str | None = None) -> dict:
     return {
@@ -6353,7 +6792,7 @@ class TestStaffUsersAdmin:
         with patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)):
             response = await self._get(staff_app, discord_id=42, q=" w ")
         assert response.status_code == 400
-        assert response.json()["detail"] == "query_too_short"
+        assert response.json()["detail"] == error_message("query_too_short")
 
     async def test_search_by_username_returns_the_players_characters(
         self, staff_app, db_session_factory
@@ -6456,7 +6895,7 @@ class TestStaffUsersAdmin:
         with patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)):
             response = await self._patch(staff_app, 99999, age=30)
         assert response.status_code == 404
-        assert response.json()["detail"] == "character_not_found"
+        assert response.json()["detail"] == error_message("character_not_found")
 
     async def test_edit_changes_fields_and_writes_an_audit_row(self, staff_app, db_session_factory):
         char_id = await seed_character(db_session_factory, discord_id=555)
@@ -6487,6 +6926,23 @@ class TestStaffUsersAdmin:
             assert action.staff_discord_id == 42
             assert action.payload["owner_discord_id"] == 555
             assert action.payload["changes"]["age"] == [20, 31]
+
+    async def test_edit_posts_a_staff_log_entry(self, staff_app, db_session_factory):
+        char_id = await seed_character(db_session_factory, discord_id=555)
+        log = AsyncMock()
+        with (
+            patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)),
+            patch.object(discord_staff, "post_staff_log", log),
+        ):
+            response = await self._patch(staff_app, char_id, age=40)
+            noop = await self._patch(staff_app, char_id, age=40)
+        assert response.status_code == 200 and noop.status_code == 200
+        log.assert_awaited_once()  # the no-op second save logs nothing
+        kwargs = log.await_args.kwargs
+        assert kwargs["action"] == "edit_character"
+        assert kwargs["staff_discord_id"] == 42
+        assert kwargs["target"] == str(char_id)
+        assert kwargs["payload"] == {"age": "20 -> 40"}
 
     async def test_edit_omitted_fields_untouched_and_null_clears(
         self, staff_app, db_session_factory
@@ -6530,12 +6986,12 @@ class TestStaffUsersAdmin:
             taken = await self._patch(staff_app, char_id, name="kat")
             bad_district = await self._patch(staff_app, char_id, district_id=77)
             empty = await self._patch(staff_app, char_id)
-        assert (taken.status_code, taken.json()["detail"]) == (400, "name_taken")
+        assert (taken.status_code, taken.json()["detail"]) == (400, error_message("name_taken"))
         assert (bad_district.status_code, bad_district.json()["detail"]) == (
             400,
-            "invalid_district",
+            error_message("invalid_district"),
         )
-        assert (empty.status_code, empty.json()["detail"]) == (400, "nothing_to_change")
+        assert (empty.status_code, empty.json()["detail"]) == (400, error_message("nothing_to_change"))
 
     # ----------------------------------------------------- district change
 

@@ -6,7 +6,7 @@
 // `/lockpick` mints) and embedding crime.html in an <iframe>, reusing that
 // page's minigame unmodified; a postMessage from crime.js on completion
 // (see that file's docstring) tells this tab to refresh.
-import { fetchJson, el, setStatusText, watchIframeResize } from "./_shared.js?v=7";
+import { fetchJson, el, setStatusText, watchIframeResize } from "./_shared.js?v=13";
 
 // Matches tabs/crime.js's/work.js's identical fix: crime.html's own
 // result screen used to disappear the instant it appeared, since the
@@ -145,7 +145,9 @@ export function mount(root, ctx) {
         `/activity/dashboard/jail/${characterId}?discord_id=${encodeURIComponent(discordId)}`
       );
       cellWrap.innerHTML = "";
-      cellWrap.append(jailCellSvg({ occupied: status.jailed, avatarUrl: status.avatar_url }));
+      cellWrap.append(
+        jailCellSvg({ occupied: status.jailed, avatarUrl: ctx.mediaUrl(status.avatar_url) })
+      );
       if (status.jailed) {
         setStatusText(statusEl, `${status.character_name} is behind bars.`);
         detailEl.textContent = `Bail: ${status.bail_cost} money -- Lockpick tries left: ${status.tries_left}/${status.tries_used + status.tries_left}`;

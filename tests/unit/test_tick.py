@@ -262,3 +262,70 @@ class TestRunTick:
         count = await tick_module.recover_pending_events(db_session_factory, redis_client)
         assert count == 0
         assert redis_client.published == []
+
+
+class FakeLogger:
+    def __init__(self) -> None:
+        self.errors: list[tuple[str, dict]] = []
+        self.infos: list[tuple[str, dict]] = []
+
+    def error(self, event: str, **kwargs: object) -> None:
+        self.errors.append((event, kwargs))
+
+    def info(self, event: str, **kwargs: object) -> None:
+        self.infos.append((event, kwargs))
+
+    def warning(self, event: str, **kwargs: object) -> None:
+        pass
+
+
+class StopLoop(Exception):
+    pass
+
+
+class TestRunForever:
+    async def test_persistent_tick_failure_does_not_crash_loop_and_dedupes_log(
+        self,
+        db_session_factory: async_sessionmaker[AsyncSession],
+        seeded_world: ContentBundle,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """A tick that keeps failing the same way must not take the whole
+        process down (FR-TCK-3 only covers one tick's own retry, not the
+        loop around it), and the same error repeating back-to-back must
+        log once, not once per interval."""
+        redis_client = FakeRedis()
+        outcomes = [
+            RuntimeError("boom"),
+            RuntimeError("boom"),
+            RuntimeError("different"),
+            None,  # succeeds
+            RuntimeError("boom"),  # same message as before, but after a success
+        ]
+
+        async def fake_run_tick(*_args, **_kwargs):
+            outcome = outcomes.pop(0)
+            if outcome is not None:
+                raise outcome
+            return []
+
+        monkeypatch.setattr(tick_module, "run_tick", fake_run_tick)
+
+        async def fake_sleep(_seconds: float) -> None:
+            if not outcomes:
+                raise StopLoop
+
+        monkeypatch.setattr(tick_module.asyncio, "sleep", fake_sleep)
+
+        fake_logger = FakeLogger()
+        monkeypatch.setattr(tick_module, "logger", fake_logger)
+
+        with pytest.raises(StopLoop):
+            await tick_module.run_forever(db_session_factory, redis_client, seeded_world, "seed", 0)
+
+        assert [event for event, _ in fake_logger.errors] == ["tick_loop_paused"] * 3
+        messages = [kwargs["error"] for _, kwargs in fake_logger.errors]
+        assert messages[0].endswith("boom")
+        assert messages[1].endswith("different")
+        assert messages[2].endswith("boom")
+        assert [event for event, _ in fake_logger.infos] == ["tick_done"]

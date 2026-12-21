@@ -5,11 +5,13 @@ produces:
 - fish
 - career_training
 imports:
+- coffee
 - grain
 - livestock
 - medicine
 - power
 - produce
+- tea
 - textiles
 - transport
 illicit_produces:
@@ -65,7 +67,7 @@ locations:
   - d4_netcaster
   - d4_smoker
 - id: academy
-  name: The Academy
+  name: The Odyssey Center
   kind: workplace
   capacity: 60
   job_ids:
