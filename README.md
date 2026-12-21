@@ -4175,3 +4175,51 @@ exact `/v1/audio/*` request/response shapes against Lemonade 11.9.0, Kokoro's vo
 attachment flow. Verified: full suite **1587 passed**; `alembic upgrade head`/`downgrade -1`/`upgrade head` on a fresh
 database; CI-gated `mypy packages/panem_shared/src packages/panem_sim/src` clean; `ruff` clean on every new/changed file
 (the repo's 47 existing lint findings elsewhere were not touched).
+
+## Staff tab "Users" panel: search a player by Discord username and edit their characters
+
+Staff could already act on a character by exact name (jail, give money, kill, ...), but had no way to
+*find* a player from who they are on Discord, and no way to change a character's details after approval
+-- a player's home district in particular is fixed at creation from their Discord role, so a wrong
+district meant a dead end. The Staff tab now opens with a **Users** panel (`tabs/staff.js`).
+
+**Search** (`GET /activity/dashboard/staff/users/search?discord_id=<staff>&q=...`). The database stores
+only Discord ids, never usernames, so a username search goes to Discord's guild-member search
+(`discord_staff.search_members`; prefix match on username or nickname -- the bot already runs with the
+Server Members intent). A pasted Discord id is looked up directly, and a character name is matched in the
+database as a fallback that still works when Discord can't be reached; the response says
+(`discord_lookup: false`) when only the fallback ran, so "no results" is never mistaken for "no such
+player". Only people who already have a row here can be returned. Each result carries the player's
+non-rejected characters. Discord ids travel as **strings**: snowflakes exceed JavaScript's 2^53, so a JSON
+number would silently arrive corrupted.
+
+**Edit** (`PATCH /activity/dashboard/staff/characters/{id}`): name, age, gender, appearance, backstory,
+home district, job title, shift phase, proxy tag. The rules live in `panem_shared.character_admin`, on
+top of the same validators players' own edits use (name format and case-insensitive uniqueness, age and
+text limits). Only fields present in the request are touched and an explicit `null` clears a nullable one;
+the UI sends only what changed, and a no-op save changes nothing and writes no audit row. Every real change
+is a `StaffAction` (`edit_character`, with each field's old/new value and the owner's Discord id) and a
+line in the staff log channel.
+
+**Changing a home district** is the careful part:
+- A character who is *at* their old home is relocated: `current_district_id` follows and
+  `location_id`/`x`/`y` reset to unset, exactly like a freshly created character (old coordinates mean
+  nothing on another district's map). A character who is away or in transit keeps their place; one who
+  is already standing in the new home is simply home (`away_since_tick` cleared).
+- Property and apartment leases in the old district are **left alone** and listed as warnings -- a move
+  doesn't dispossess anyone.
+- The player's **Discord district role is swapped too** (on by default, a checkbox in the UI), because
+  that role is what gates the district's forum. Done best-effort through Discord's REST API using the same
+  resolution as the bot (`DISTRICT_N_ROLE_ID` override, otherwise the role named after the district); the old role is
+  kept if the player has another active character homed there. If Discord can't be reached or the bot lacks
+  Manage Roles, the database change still lands and the response says which role change didn't.
+
+**Verified.** 49 new tests (`tests/unit/test_character_admin.py`, `TestStaffUsersAdmin` in `test_api_app.py`);
+full suite 1636 passed; CI-gated `mypy` clean. Also exercised end to end in headless Chromium against the
+real API and real `staff.js` (search, open a character, change name/age/district, confirm dialog, save, no-op
+save, name-taken error, role calls observed) with only Discord's REST helpers faked -- not against a real
+Discord server. `ASSET_VERSION` 52 -> 53, `app.js?v=` 53, `dashboard.css?v=` 26.
+
+Found while in here, not touched: `dashboard_routes.py` references undefined `logger` (twice) and
+`STATIC_DIR` in the ambient-music upload/list routes (`ruff` F821) -- those branches would raise `NameError`
+if hit.
