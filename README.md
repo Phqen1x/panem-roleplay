@@ -4617,18 +4617,16 @@ line in the staff log channel.
   is already standing in the new home is simply home (`away_since_tick` cleared).
 - Property and apartment leases in the old district are **left alone** and listed as warnings -- a move
   doesn't dispossess anyone.
-- The player's **Discord district role is swapped too** (on by default, a checkbox in the UI), because
-  that role is what gates the district's forum. Done best-effort through Discord's REST API using the same
-  resolution as the bot (`DISTRICT_N_ROLE_ID` override, otherwise the role named after the district); the old role is
-  kept if the player has another active character homed there. If Discord can't be reached or the bot lacks
-  Manage Roles, the database change still lands and the response says which role change didn't.
+- The player's **forum access moves too** (on by default, a checkbox in the UI). There are no Discord district
+  roles anymore: approving a character grants its player a per-member view+post permission on their own district's
+  forum (`CharactersCog._grant_district_forum_access`), so a home-district change grants that on the new district's
+  forum and removes the member's overwrite from the old one (`discord_staff.set_member_channel_access`, REST). The old
+  access is kept when the player has another *approved* character living there, and nothing is touched for a character
+  who isn't approved (access is only ever granted on approval). Best-effort: if the bot lacks Manage Channels, the
+  player isn't in the server, or a district has no registered forum, the database change still lands and the response
+  says which part didn't.
 
 **Verified.** 50 new tests (`tests/unit/test_character_admin.py`, `TestStaffUsersAdmin` in `test_api_app.py`); CI-gated `mypy` clean. Also exercised end to end in headless Chromium against the
 real API and real `staff.js` (search, open a character, change name/age/district, confirm dialog, save, no-op
-save, name-taken error, role calls observed) with only Discord's REST helpers faked -- not against a real
-Discord server. `ASSET_VERSION` 71, `app.js?v=` 78, `dashboard.css?v=` 39 (bumped past `main`'s when the two were merged).
-
-Found while in here, not touched: `dashboard_routes.py` references undefined `logger` (twice) and
-`STATIC_DIR` in the ambient-music upload/list routes (`ruff` F821) -- those branches would raise `NameError`
-if hit.
-
+save, name-taken error, access calls observed) with only Discord's REST helpers faked -- not against a real
+Discord server. `ASSET_VERSION` 72, `app.js?v=` 79, `dashboard.css?v=` 39 (bumped past `main`'s when the two were merged).

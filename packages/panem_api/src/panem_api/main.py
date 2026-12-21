@@ -41,11 +41,6 @@ def main() -> None:
         static_dir=Path(settings.static_uploads_dir) if settings.static_uploads_dir else None,
         activity_public_url=settings.activity_public_url,
         tick_interval_seconds=settings.tick_interval_seconds,
-        district_role_overrides={
-            district_id: role_id
-            for district_id in range(13)
-            if (role_id := settings.role_id_override_for_district(district_id))
-        },
     )
     uvicorn.run(app, host=settings.api_host, port=settings.api_port)
 

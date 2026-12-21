@@ -29,6 +29,7 @@ from panem_shared.db.models import (
     AfflictionType,
     ApartmentLease,
     Character,
+    DiscordChannel,
     DistrictState,
     EngagementSettings,
     ExhaustionSettings,
@@ -6913,7 +6914,7 @@ class TestStaffUsersAdmin:
         body = response.json()
         assert body["changed"] == ["age", "backstory", "job_title", "name", "shift_phase"]
         assert body["character"]["name"] == "Wren Ash"
-        assert body["roles"] is None
+        assert body["access"] is None
         async with db_session_factory() as session:
             character = await session.get(Character, char_id)
             assert (character.name, character.age, character.job_title) == ("Wren Ash", 31, "Baker")
@@ -6998,67 +6999,172 @@ class TestStaffUsersAdmin:
     async def test_district_change_moves_an_at_home_character(self, staff_app, db_session_factory):
         char_id = await seed_character(db_session_factory, discord_id=555)
         with patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)):
-            response = await self._patch(staff_app, char_id, district_id=0, sync_roles=False)
+            response = await self._patch(staff_app, char_id, district_id=0, sync_access=False)
         assert response.status_code == 200
         assert response.json()["character"]["district_id"] == 0
-        assert response.json()["roles"] is None
+        assert response.json()["access"] is None
         async with db_session_factory() as session:
             character = await session.get(Character, char_id)
             assert (character.district_id, character.current_district_id) == (0, 0)
             assert character.location_id is None
 
-    async def test_district_change_swaps_the_discord_district_roles(
-        self, staff_app, db_session_factory
-    ):
+    async def _seed_forums(self, session_factory) -> None:
+        """Districts 0 and 1's registered forum channels (the channels a
+        character's player is granted per-member access to on approval)."""
+        async with session_factory() as session, session.begin():
+            session.add(DiscordChannel(district_id=0, kind="forum", channel_id=1000))
+            session.add(DiscordChannel(district_id=1, kind="forum", channel_id=1001))
+
+    async def test_district_change_moves_forum_access(self, staff_app, db_session_factory):
+        await self._seed_forums(db_session_factory)
         char_id = await seed_character(db_session_factory, discord_id=555)
-        roles = [{"id": "10", "name": "The Capitol"}, {"id": "11", "name": "District 1"}]
-        member = {"user": {"id": "555", "username": "u"}, "roles": ["11", "999"]}
-        set_role = AsyncMock(return_value=True)
+        set_access = AsyncMock(return_value=True)
         with (
             patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)),
-            patch.object(discord_staff, "fetch_member", AsyncMock(return_value=member)),
-            patch.object(discord_staff, "fetch_guild_roles", AsyncMock(return_value=roles)),
-            patch.object(discord_staff, "set_member_role", set_role),
+            patch.object(discord_staff, "set_member_channel_access", set_access),
         ):
             response = await self._patch(staff_app, char_id, district_id=0)
         assert response.status_code == 200
-        assert response.json()["roles"] == {"removed": True, "added": True, "note": None}
-        calls = [(c.args[:2], c.kwargs["add"]) for c in set_role.await_args_list]
-        assert calls == [((555, 10), True), ((555, 11), False)]
+        assert response.json()["access"] == {"granted": True, "revoked": True, "note": None}
+        calls = [(c.args, c.kwargs["grant"]) for c in set_access.await_args_list]
+        # Grant the new district's forum (0 -> channel 1000), then revoke the old (1 -> 1001).
+        assert calls == [((1000, 555), True), ((1001, 555), False)]
 
-    async def test_old_role_is_kept_when_another_character_still_lives_there(
+    async def test_old_forum_access_is_kept_when_another_approved_character_lives_there(
         self, staff_app, db_session_factory
     ):
+        await self._seed_forums(db_session_factory)
         char_id = await seed_character(db_session_factory, discord_id=555)
         await seed_character(
             db_session_factory, discord_id=555, character_overrides={"name": "Second"}
         )
-        roles = [{"id": "10", "name": "The Capitol"}, {"id": "11", "name": "District 1"}]
-        member = {"user": {"id": "555", "username": "u"}, "roles": ["11"]}
-        set_role = AsyncMock(return_value=True)
+        set_access = AsyncMock(return_value=True)
         with (
             patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)),
-            patch.object(discord_staff, "fetch_member", AsyncMock(return_value=member)),
-            patch.object(discord_staff, "fetch_guild_roles", AsyncMock(return_value=roles)),
-            patch.object(discord_staff, "set_member_role", set_role),
+            patch.object(discord_staff, "set_member_channel_access", set_access),
         ):
             response = await self._patch(staff_app, char_id, district_id=0)
-        roles_result = response.json()["roles"]
-        assert roles_result["added"] is True
-        assert roles_result["removed"] is None
-        assert "another character" in roles_result["note"]
-        assert [c.kwargs["add"] for c in set_role.await_args_list] == [True]
+        access = response.json()["access"]
+        assert access["granted"] is True
+        assert access["revoked"] is None
+        assert "another approved character" in access["note"]
+        assert [c.kwargs["grant"] for c in set_access.await_args_list] == [True]
 
-    async def test_role_sync_failure_is_reported_but_the_edit_still_lands(
+    async def test_an_unapproved_character_gets_no_forum_changes(
         self, staff_app, db_session_factory
     ):
-        char_id = await seed_character(db_session_factory, discord_id=555)
+        await self._seed_forums(db_session_factory)
+        char_id = await seed_character(
+            db_session_factory,
+            discord_id=555,
+            character_overrides={"status": CharacterStatus.PENDING.value},
+        )
+        set_access = AsyncMock(return_value=True)
         with (
             patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)),
-            patch.object(discord_staff, "fetch_member", AsyncMock(return_value=None)),
+            patch.object(discord_staff, "set_member_channel_access", set_access),
         ):
             response = await self._patch(staff_app, char_id, district_id=0)
         assert response.status_code == 200
-        assert "roles were not changed" in response.json()["roles"]["note"]
+        assert "isn't approved" in response.json()["access"]["note"]
+        set_access.assert_not_awaited()
+
+    async def test_forum_sync_failure_is_reported_but_the_edit_still_lands(
+        self, staff_app, db_session_factory
+    ):
+        await self._seed_forums(db_session_factory)
+        char_id = await seed_character(db_session_factory, discord_id=555)
+        with (
+            patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)),
+            patch.object(
+                discord_staff, "set_member_channel_access", AsyncMock(return_value=False)
+            ),
+        ):
+            response = await self._patch(staff_app, char_id, district_id=0)
+        assert response.status_code == 200
+        access = response.json()["access"]
+        assert access["granted"] is False and access["revoked"] is False
+        assert "Couldn't give them access" in access["note"]
         async with db_session_factory() as session:
             assert (await session.get(Character, char_id)).district_id == 0
+
+    async def test_a_district_without_a_registered_forum_is_reported(
+        self, staff_app, db_session_factory
+    ):
+        char_id = await seed_character(db_session_factory, discord_id=555)  # no forums seeded
+        set_access = AsyncMock(return_value=True)
+        with (
+            patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)),
+            patch.object(discord_staff, "set_member_channel_access", set_access),
+        ):
+            response = await self._patch(staff_app, char_id, district_id=0)
+        assert response.status_code == 200
+        assert "no registered forum" in response.json()["access"]["note"]
+        set_access.assert_not_awaited()
+
+
+class TestSetMemberChannelAccess:
+    """`discord_staff.set_member_channel_access` against a faked Discord REST."""
+
+    def _route(self, handler):
+        real = httpx.AsyncClient
+        return patch.object(
+            discord_staff.httpx,
+            "AsyncClient",
+            lambda *a, **k: real(*a, **{**k, "transport": httpx.MockTransport(handler)}),
+        )
+
+    async def test_grant_merges_with_the_members_existing_overwrite(self):
+        sent: dict[str, object] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                return httpx.Response(
+                    200,
+                    json={
+                        "permission_overwrites": [
+                            {"id": "555", "type": 1, "allow": str(1 << 6), "deny": str(1 << 11)},
+                            {"id": "777", "type": 0, "allow": "0", "deny": "0"},
+                        ]
+                    },
+                )
+            sent["method"] = request.method
+            sent["url"] = str(request.url)
+            sent["body"] = json.loads(request.content)
+            return httpx.Response(204)
+
+        with self._route(handler):
+            ok = await discord_staff.set_member_channel_access(
+                1000, 555, bot_token="t", grant=True, reason="because"
+            )
+        assert ok is True
+        assert sent["method"] == "PUT"
+        assert sent["url"].endswith("/channels/1000/permissions/555")  # type: ignore[union-attr]
+        body = sent["body"]
+        assert body["type"] == 1  # type: ignore[index]
+        view_send_threads = (1 << 10) | (1 << 11) | (1 << 38)
+        assert int(body["allow"]) == view_send_threads | (1 << 6)  # type: ignore[index]
+        assert int(body["deny"]) == 0  # type: ignore[index]  # the send-messages deny was lifted
+
+    async def test_revoke_deletes_the_overwrite_and_treats_404_as_done(self):
+        seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.method)
+            return httpx.Response(404)
+
+        with self._route(handler):
+            ok = await discord_staff.set_member_channel_access(
+                1000, 555, bot_token="t", grant=False, reason="because"
+            )
+        assert ok is True
+        assert seen == ["DELETE"]
+
+    async def test_failures_and_missing_config_return_false(self):
+        with self._route(lambda r: httpx.Response(403)):
+            assert not await discord_staff.set_member_channel_access(
+                1000, 555, bot_token="t", grant=False, reason="x"
+            )
+        assert not await discord_staff.set_member_channel_access(
+            1000, 555, bot_token="", grant=True, reason="x"
+        )
