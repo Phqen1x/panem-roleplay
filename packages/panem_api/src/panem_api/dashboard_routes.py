@@ -33,6 +33,7 @@ import json
 import random
 import secrets
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
 
@@ -47,6 +48,7 @@ from panem_shared import affliction_types as affliction_types_svc
 from panem_shared import ambient as ambient_svc
 from panem_shared import avatars as avatars_svc
 from panem_shared import blackmarket as blackmarket_svc
+from panem_shared import character_admin as character_admin_svc
 from panem_shared import bulletin as bulletin_svc
 from panem_shared import characters as characters_svc
 from panem_shared import constants, hobby_levels, job_levels, simtime
@@ -4036,6 +4038,86 @@ class StaffGiveJobResponse(BaseModel):
     shift_phase: str
 
 
+class StaffCharacterAdminView(BaseModel):
+    """Everything the Staff tab's Users panel shows and lets staff edit for
+    one character (the editable subset is `character_admin.EDITABLE_FIELDS`;
+    the rest is read-only context)."""
+
+    id: int
+    name: str
+    age: int
+    gender: str | None
+    district_id: int
+    current_district_id: int
+    appearance: str
+    backstory: str
+    status: str
+    rp_mode: str
+    job_title: str | None
+    shift_phase: str | None
+    proxy_tag: str | None
+    money: int
+    reputation: float
+    location_id: str | None
+
+
+class StaffUserResult(BaseModel):
+    # A string, not an int: Discord snowflakes exceed JavaScript's 2**53
+    # safe-integer range, so a JSON number would arrive silently corrupted.
+    discord_id: str
+    username: str | None
+    display_name: str | None
+    banned: bool
+    max_characters_override: int | None
+    characters: list[StaffCharacterAdminView]
+
+
+class StaffUserSearchResponse(BaseModel):
+    query: str
+    results: list[StaffUserResult]
+    # False when Discord's member search couldn't be reached/answered --
+    # results then only reflect database matches (a character name or a
+    # pasted Discord id), and the UI says so rather than implying nobody
+    # by that username exists.
+    discord_lookup: bool
+
+
+class StaffEditCharacterRequest(BaseModel):
+    """Only the fields actually present in the request body are changed
+    (`model_fields_set`), so omitting a field leaves it alone while an
+    explicit `null` clears the nullable ones (`gender`, `job_title`,
+    `shift_phase`, `proxy_tag`)."""
+
+    discord_id: int
+    name: str | None = None
+    age: int | None = None
+    gender: str | None = None
+    appearance: str | None = None
+    backstory: str | None = None
+    district_id: int | None = None
+    job_title: str | None = None
+    shift_phase: str | None = None
+    proxy_tag: str | None = None
+    # Also move the player's Discord district role (best effort, through
+    # Discord's REST API) when the home district changes -- the role is what
+    # gates the district's forum, so without it the character would be in a
+    # district whose channels their account can't see.
+    sync_roles: bool = True
+
+
+class StaffRoleSyncResult(BaseModel):
+    removed: bool | None = None
+    added: bool | None = None
+    note: str | None = None
+
+
+class StaffEditCharacterResponse(BaseModel):
+    character: StaffCharacterAdminView
+    changed: list[str]
+    warnings: list[str]
+    roles: StaffRoleSyncResult | None = None
+
+
 class StaffGiveMasteryRequest(BaseModel):
     discord_id: int
     character_name: str
@@ -4427,6 +4509,27 @@ class DeleteAmbientTrackRequest(BaseModel):
     discord_id: int
 
 
+def _staff_character_view(character: Character) -> StaffCharacterAdminView:
+    return StaffCharacterAdminView(
+        id=character.id,
+        name=character.name,
+        age=character.age,
+        gender=character.gender,
+        district_id=character.district_id,
+        current_district_id=character.current_district_id,
+        appearance=character.appearance,
+        backstory=character.backstory,
+        status=character.status,
+        rp_mode=character.rp_mode,
+        job_title=character.job_title,
+        shift_phase=character.shift_phase,
+        proxy_tag=character.proxy_tag,
+        money=character.money,
+        reputation=character.reputation,
+        location_id=character.location_id,
+    )
+
+
 def build_staff_router(
     *,
     content: ContentBundle,
@@ -4437,6 +4540,7 @@ def build_staff_router(
     staff_role_ids: frozenset[int] = frozenset(),
     staff_user_ids: frozenset[int] = frozenset(),
     log_channel_id: int = 0,
+    district_role_overrides: Mapping[int, int] | None = None,
     roleplay_role_id: int = 0,
 ) -> APIRouter:
     """The Staff tab's REST surface -- the dashboard equivalent of `/staff
@@ -4909,6 +5013,312 @@ def build_staff_router(
         if row is None:
             raise HTTPException(status_code=404, detail=error_message("character_not_found"))
         return row
+
+    # ---- Users: find a player by Discord username, edit their characters ----
+
+    def _member_names(member: dict[str, object] | None) -> tuple[str | None, str | None]:
+        """(username, display name) out of a Discord guild-member object."""
+        if not member:
+            return None, None
+        user_obj = member.get("user")
+        user_obj = user_obj if isinstance(user_obj, dict) else {}
+        username = user_obj.get("username")
+        display = member.get("nick") or user_obj.get("global_name") or username
+        return (
+            str(username) if username else None,
+            str(display) if display else None,
+        )
+
+    @router.get("/users/search", response_model=StaffUserSearchResponse)
+    async def search_users(discord_id: int, q: str) -> StaffUserSearchResponse:
+        """Find players by Discord username/nickname (Discord's member
+        search), a pasted Discord id, or -- as a fallback that works even
+        when Discord can't be reached -- a character name. Only players who
+        already have a row here (i.e. have used the bot) can be returned;
+        each comes back with their non-rejected characters."""
+        await _require_staff(discord_id)
+        query = q.strip()
+        if len(query) < 2:
+            raise HTTPException(status_code=400, detail=error_message("query_too_short"))
+        factory = _require_session_factory(session_factory)
+
+        members: dict[int, dict[str, object] | None] = {}
+        discord_lookup = True
+        if query.isdigit() and 15 <= len(query) <= 20:
+            members[int(query)] = await discord_staff.fetch_member(
+                int(query), bot_token=discord_token, guild_id=discord_guild_id
+            )
+        else:
+            found = await discord_staff.search_members(
+                query, bot_token=discord_token, guild_id=discord_guild_id, limit=10
+            )
+            if found is None:
+                discord_lookup = False
+            else:
+                for member in found:
+                    user_obj = member.get("user")
+                    if isinstance(user_obj, dict) and str(user_obj.get("id", "")).isdigit():
+                        members[int(user_obj["id"])] = member
+
+        async with session_scope(factory) as session:
+            # Character-name fallback (and the only path when Discord is
+            # unreachable): owners of any character whose name contains the query.
+            owner_rows = (
+                await session.execute(
+                    select(User.discord_id)
+                    .join(Character, Character.user_id == User.id)
+                    .where(
+                        Character.name.ilike(f"%{query}%"),
+                        Character.status != CharacterStatus.REJECTED.value,
+                    )
+                    .distinct()
+                    .limit(10)
+                )
+            ).scalars()
+            for owner_discord_id in owner_rows:
+                members.setdefault(int(owner_discord_id), None)
+
+            users = (
+                (await session.execute(select(User).where(User.discord_id.in_(list(members)))))
+                .scalars()
+                .all()
+            )
+            users = sorted(users, key=lambda u: u.id)[:10]
+            by_user: dict[int, list[Character]] = {u.id: [] for u in users}
+            if users:
+                chars = (
+                    (
+                        await session.execute(
+                            select(Character)
+                            .where(
+                                Character.user_id.in_(list(by_user)),
+                                Character.status != CharacterStatus.REJECTED.value,
+                            )
+                            .order_by(Character.id)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                for character in chars:
+                    by_user[character.user_id].append(character)
+
+            # Names for owners found only through a character name -- one
+            # REST call each, at most 10.
+            missing = [u.discord_id for u in users if members.get(u.discord_id) is None]
+            if missing and discord_lookup:
+                fetched = await asyncio.gather(
+                    *(
+                        discord_staff.fetch_member(
+                            did, bot_token=discord_token, guild_id=discord_guild_id
+                        )
+                        for did in missing
+                    )
+                )
+                for did, member in zip(missing, fetched, strict=True):
+                    members[did] = member
+
+            results = []
+            for user in users:
+                username, display = _member_names(members.get(user.discord_id))
+                results.append(
+                    StaffUserResult(
+                        discord_id=str(user.discord_id),
+                        username=username,
+                        display_name=display,
+                        banned=user.banned_at is not None,
+                        max_characters_override=user.max_characters_override,
+                        characters=[_staff_character_view(c) for c in by_user[user.id]],
+                    )
+                )
+        return StaffUserSearchResponse(query=query, results=results, discord_lookup=discord_lookup)
+
+    def _role_id_for_district(district_id: int, roles: list[dict[str, object]]) -> int | None:
+        """The role gating a district's forum, resolved the way the bot and
+        `scripts/setup_guild.py` resolve it: an `.env` override id if one is
+        set, otherwise the role named after the district."""
+        override = (district_role_overrides or {}).get(district_id, 0)
+        if override:
+            return override
+        district = content.districts.get(district_id)
+        if district is None:
+            return None
+        for role in roles:
+            if role.get("name") == district.name and str(role.get("id", "")).isdigit():
+                return int(str(role["id"]))
+        return None
+
+    async def _sync_district_roles(
+        *,
+        owner_discord_id: int,
+        old_district_id: int,
+        new_district_id: int,
+        keep_old_role: bool,
+        staff_discord_id: int,
+        character_name: str,
+    ) -> StaffRoleSyncResult:
+        if not discord_token or not discord_guild_id:
+            return StaffRoleSyncResult(
+                note="Discord isn't configured here; roles were not changed."
+            )
+        member = await discord_staff.fetch_member(
+            owner_discord_id, bot_token=discord_token, guild_id=discord_guild_id
+        )
+        if member is None:
+            return StaffRoleSyncResult(
+                note="Couldn't find this player in the Discord server; roles were not changed."
+            )
+        roles = await discord_staff.fetch_guild_roles(
+            bot_token=discord_token, guild_id=discord_guild_id
+        )
+        if roles is None:
+            return StaffRoleSyncResult(
+                note="Couldn't read the server's roles from Discord; roles were not changed."
+            )
+        reason = (
+            f"Panem staff {staff_discord_id}: moved {character_name} to district {new_district_id}"
+        )
+        result = StaffRoleSyncResult()
+        notes: list[str] = []
+        held = {int(r) for r in member.get("roles", [])}
+
+        new_role = _role_id_for_district(new_district_id, roles)
+        if new_role is None:
+            notes.append("No Discord role found for the new district.")
+        elif new_role in held:
+            result.added = True
+        else:
+            result.added = await discord_staff.set_member_role(
+                owner_discord_id,
+                new_role,
+                add=True,
+                bot_token=discord_token,
+                guild_id=discord_guild_id,
+                reason=reason,
+            )
+            if not result.added:
+                notes.append(
+                    "Couldn't add the new district role (check the bot's Manage Roles permission)."
+                )
+
+        old_role = _role_id_for_district(old_district_id, roles)
+        if keep_old_role:
+            notes.append("Kept the old district role: they have another character there.")
+        elif old_role is None:
+            notes.append("No Discord role found for the old district.")
+        elif old_role not in held:
+            result.removed = True
+        else:
+            result.removed = await discord_staff.set_member_role(
+                owner_discord_id,
+                old_role,
+                add=False,
+                bot_token=discord_token,
+                guild_id=discord_guild_id,
+                reason=reason,
+            )
+            if not result.removed:
+                notes.append("Couldn't remove the old district role.")
+        result.note = " ".join(notes) or None
+        return result
+
+    @router.patch("/characters/{character_id}", response_model=StaffEditCharacterResponse)
+    async def edit_character(
+        character_id: int, body: StaffEditCharacterRequest
+    ) -> StaffEditCharacterResponse:
+        """Change a player's character: name, age, gender, appearance,
+        backstory, home district, job and proxy tag. See
+        `panem_shared.character_admin` for the rules (notably what a home
+        district change does to the character's location)."""
+        await _require_staff(body.discord_id)
+        changes = {
+            key: getattr(body, key)
+            for key in body.model_fields_set
+            if key in character_admin_svc.EDITABLE_FIELDS
+        }
+        factory = _require_session_factory(session_factory)
+        async with session_scope(factory) as session:
+            character = await session.get(Character, character_id)
+            if character is None or character.status == CharacterStatus.REJECTED.value:
+                raise HTTPException(status_code=404, detail=error_message("character_not_found"))
+            try:
+                edit = await character_admin_svc.apply_character_edit(
+                    session,
+                    character,
+                    changes,
+                    valid_district_ids=set(content.districts),
+                )
+            except ServiceError as exc:
+                raise _http_from_service_error(exc) from exc
+
+            owner = await session.get(User, character.user_id)
+            owner_discord_id = owner.discord_id if owner is not None else 0
+            keep_old_role = False
+            if edit.district_changed:
+                keep_old_role = (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(Character)
+                        .where(
+                            Character.user_id == character.user_id,
+                            Character.id != character.id,
+                            Character.district_id == edit.old_district_id,
+                            Character.status.in_(
+                                [CharacterStatus.PENDING.value, CharacterStatus.APPROVED.value]
+                            ),
+                        )
+                    )
+                ).scalar_one() > 0
+            if edit.changes:
+                session.add(
+                    StaffAction(
+                        staff_discord_id=body.discord_id,
+                        action="edit_character",
+                        target=str(character.id),
+                        payload={
+                            "owner_discord_id": owner_discord_id,
+                            "changes": {k: [old, new] for k, (old, new) in edit.changes.items()},
+                        },
+                    )
+                )
+            view = _staff_character_view(character)
+            character_name = character.name
+
+        roles: StaffRoleSyncResult | None = None
+        if edit.district_changed and body.sync_roles and owner_discord_id:
+            assert edit.new_district_id is not None
+            roles = await _sync_district_roles(
+                owner_discord_id=owner_discord_id,
+                old_district_id=edit.old_district_id,
+                new_district_id=edit.new_district_id,
+                keep_old_role=keep_old_role,
+                staff_discord_id=body.discord_id,
+                character_name=character_name,
+            )
+        if edit.changes:
+
+            def _short(value: object) -> str:
+                text = "--" if value is None else str(value)
+                return text if len(text) <= 80 else text[:77] + "..."
+
+            await discord_staff.post_staff_log(
+                channel_id=log_channel_id,
+                bot_token=discord_token,
+                action="edit_character",
+                staff_discord_id=body.discord_id,
+                target=str(character_id),
+                target_label=f"**{character_name}** (owner <@{owner_discord_id}>)",
+                payload={
+                    field: f"{_short(old)} -> {_short(new)}"
+                    for field, (old, new) in sorted(edit.changes.items())
+                },
+            )
+        return StaffEditCharacterResponse(
+            character=view,
+            changed=sorted(edit.changes),
+            warnings=edit.warnings,
+            roles=roles,
+        )
 
     @router.get("/goods", response_model=list[StaffGoodOption])
     async def list_goods() -> list[StaffGoodOption]:

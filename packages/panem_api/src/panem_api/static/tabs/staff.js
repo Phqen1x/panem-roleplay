@@ -1926,8 +1926,264 @@ function flagsPanel(ctx) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Users: find a player by Discord username (or id, or a character name) and
+// edit their characters -- home district, name, age, gender, appearance,
+// backstory, job, proxy tag. Backed by `GET /staff/users/search` and
+// `PATCH /staff/characters/{id}` (`panem_shared.character_admin` has the
+// rules). Only the fields staff actually changed are sent, so saving a form
+// can never overwrite a field someone else edited in the meantime.
+// ---------------------------------------------------------------------------
+const USER_GENDER_OPTIONS = [
+  { value: "", label: "-- unset --" },
+  { value: "male", label: "Male" },
+  { value: "female", label: "Female" },
+  { value: "nonbinary", label: "Nonbinary" },
+];
+const USER_SHIFT_PHASE_OPTIONS = [{ value: "", label: "-- none --" }, ...SHIFT_PHASE_OPTIONS];
+
+function characterEditor(ctx, initial, { onSaved }) {
+  let current = initial;
+  const districtLabel = (id) =>
+    ctx.districtName ? ctx.districtName(id) : id === 0 ? "The Capitol" : `District ${id}`;
+
+  const nameInput = el("input", { type: "text", maxlength: "32" });
+  const ageInput = el("input", { type: "number", min: "0", max: "200" });
+  const genderSelect = dropdown(USER_GENDER_OPTIONS);
+  const districtSelect = districtDropdown(ctx);
+  const appearanceInput = el("textarea", { rows: "2", maxlength: "400" });
+  const backstoryInput = el("textarea", { rows: "4", maxlength: "1500" });
+  const jobInput = el("input", { type: "text", maxlength: "80", placeholder: "(no job)" });
+  const phaseSelect = dropdown(USER_SHIFT_PHASE_OPTIONS);
+  const tagInput = el("input", { type: "text", maxlength: "12", placeholder: "(none)" });
+  const roleSync = el("input", { type: "checkbox", checked: "checked" });
+  const info = el("p", { class: "tab-status" });
+  const result = el("p", { class: "result-line" });
+  const saveBtn = el("button", { class: "btn", type: "button" }, "Save changes");
+
+  function fill(character) {
+    current = character;
+    nameInput.value = character.name;
+    ageInput.value = String(character.age);
+    genderSelect.value = character.gender || "";
+    districtSelect.value = String(character.district_id);
+    appearanceInput.value = character.appearance || "";
+    backstoryInput.value = character.backstory || "";
+    jobInput.value = character.job_title || "";
+    phaseSelect.value = character.shift_phase || "";
+    tagInput.value = character.proxy_tag || "";
+    info.textContent =
+      `#${character.id} · ${character.status} · ${character.rp_mode} mode · ` +
+      `currently in ${districtLabel(character.current_district_id)} · ` +
+      `${character.money} money · reputation ${Number(character.reputation).toFixed(1)}`;
+  }
+  fill(initial);
+
+  // Only what differs from the stored character: an unchanged field is never
+  // sent, and `null` explicitly clears a nullable one.
+  function diff() {
+    const changes = {};
+    const name = nameInput.value.trim();
+    if (name !== current.name) changes.name = name;
+    const age = Number(ageInput.value);
+    if (ageInput.value.trim() !== "" && age !== current.age) changes.age = age;
+    const gender = genderSelect.value || null;
+    if (gender !== (current.gender || null)) changes.gender = gender;
+    const district = Number(districtSelect.value);
+    if (district !== current.district_id) changes.district_id = district;
+    if (appearanceInput.value.trim() !== (current.appearance || "")) {
+      changes.appearance = appearanceInput.value.trim();
+    }
+    if (backstoryInput.value.trim() !== (current.backstory || "")) {
+      changes.backstory = backstoryInput.value.trim();
+    }
+    const job = jobInput.value.trim() || null;
+    if (job !== (current.job_title || null)) changes.job_title = job;
+    const phase = phaseSelect.value || null;
+    if (phase !== (current.shift_phase || null)) changes.shift_phase = phase;
+    const tag = tagInput.value.trim() || null;
+    if (tag !== (current.proxy_tag || null)) changes.proxy_tag = tag;
+    return changes;
+  }
+
+  saveBtn.addEventListener("click", async () => {
+    result.textContent = "";
+    result.className = "result-line";
+    const changes = diff();
+    if (Object.keys(changes).length === 0) {
+      result.textContent = "Nothing changed.";
+      return;
+    }
+    if ("district_id" in changes) {
+      const ok = confirm(
+        `Move ${current.name} from ${districtLabel(current.district_id)} to ` +
+          `${districtLabel(changes.district_id)}?` +
+          (current.current_district_id === current.district_id
+            ? " They are at home, so they will be relocated there."
+            : " They are away from home right now, so they stay where they are.") +
+          (roleSync.checked ? " Their Discord district role will be swapped." : "")
+      );
+      if (!ok) return;
+    }
+    saveBtn.disabled = true;
+    try {
+      const body = await fetchJson(`/activity/dashboard/staff/characters/${current.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          discord_id: ctx.discordId(),
+          ...changes,
+          sync_roles: roleSync.checked,
+        }),
+      });
+      fill(body.character);
+      onSaved(body.character);
+      const notes = [...body.warnings];
+      if (body.roles && body.roles.note) notes.push(body.roles.note);
+      result.className = "result-line win";
+      result.textContent =
+        body.changed.length === 0
+          ? "Nothing changed."
+          : `Saved: ${body.changed.join(", ")}.` +
+            (body.roles
+              ? ` Discord roles: ${body.roles.added ? "new added" : "new not added"}, ` +
+                `${body.roles.removed ? "old removed" : "old not removed"}.`
+              : "") +
+            (notes.length ? ` ${notes.join(" ")}` : "");
+    } catch (err) {
+      result.className = "result-line lose";
+      result.textContent = err.message;
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
+
+  const row = (label, input) => el("div", { class: "field-row" }, el("label", { text: label }), input);
+  return el(
+    "div",
+    { class: "staff-character-editor" },
+    info,
+    row("Name", nameInput),
+    row("Age", ageInput),
+    row("Gender", genderSelect),
+    row("Home district", districtSelect),
+    row("Appearance", appearanceInput),
+    row("Backstory", backstoryInput),
+    row("Job title", jobInput),
+    row("Shift phase", phaseSelect),
+    row("Proxy tag", tagInput),
+    el(
+      "div",
+      { class: "field-row" },
+      el("label", { text: "Discord role" }),
+      roleSync,
+      el("span", { class: "tab-status", text: "Move their district role with the character" })
+    ),
+    el("div", { class: "field-row" }, saveBtn),
+    result
+  );
+}
+
+function usersPanel(ctx) {
+  const queryInput = el("input", {
+    type: "text",
+    placeholder: "Discord username, nickname or ID (or a character name)",
+  });
+  const searchBtn = el("button", { class: "btn", type: "button" }, "Search");
+  const status = el("p", { class: "tab-status" });
+  const results = el("div", { class: "staff-user-results" });
+
+  function userCard(user) {
+    const summaries = [];
+    const characterBlocks = user.characters.map((character) => {
+      const summary = el("summary", {});
+      const label = (c) =>
+        `${c.name} · ${ctx.districtName ? ctx.districtName(c.district_id) : `District ${c.district_id}`} · ${c.status}`;
+      summary.textContent = label(character);
+      summaries.push(summary);
+      const editor = characterEditor(ctx, character, {
+        onSaved: (updated) => {
+          summary.textContent = label(updated);
+        },
+      });
+      return el("details", { class: "staff-character" }, summary, editor);
+    });
+    const names = [user.username, user.display_name && user.display_name !== user.username ? `(${user.display_name})` : null]
+      .filter(Boolean)
+      .join(" ");
+    const tags = [];
+    if (user.banned) tags.push("BANNED");
+    if (user.max_characters_override != null) tags.push(`character limit ${user.max_characters_override}`);
+    return el(
+      "div",
+      { class: "staff-user" },
+      el("h3", { text: names || "(username unknown)" }),
+      el("p", { class: "tab-status", text: [`Discord ID ${user.discord_id}`, ...tags].join(" · ") }),
+      characterBlocks.length > 0
+        ? characterBlocks
+        : el("p", { class: "tab-status", text: "No characters." })
+    );
+  }
+
+  async function search() {
+    const q = queryInput.value.trim();
+    results.replaceChildren();
+    if (q.length < 2) {
+      setStatusText(status, "Type at least 2 characters.", { error: true });
+      return;
+    }
+    setStatusText(status, "Searching…");
+    searchBtn.disabled = true;
+    try {
+      const params = new URLSearchParams({ discord_id: String(ctx.discordId()), q });
+      const body = await fetchJson(`/activity/dashboard/staff/users/search?${params}`);
+      if (body.results.length === 0) {
+        setStatusText(
+          status,
+          body.discord_lookup
+            ? "No players found. They may not have used the bot yet."
+            : "No matches. Discord's member search is unavailable right now, so only character names and pasted IDs can be matched."
+        );
+        return;
+      }
+      setStatusText(
+        status,
+        body.discord_lookup
+          ? `${body.results.length} player(s) found.`
+          : "Discord's member search is unavailable right now -- showing matches by character name only."
+      );
+      results.append(...body.results.map(userCard));
+    } catch (err) {
+      setStatusText(status, err.message, { error: true });
+    } finally {
+      searchBtn.disabled = false;
+    }
+  }
+
+  searchBtn.addEventListener("click", search);
+  queryInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") search();
+  });
+
+  return el(
+    "div",
+    { class: "panel" },
+    el("h2", { text: "Users" }),
+    el("p", {
+      class: "tab-status",
+      text:
+        "Search a player by Discord username to view and edit their characters -- " +
+        "including moving a character to a different home district.",
+    }),
+    el("div", { class: "field-row" }, queryInput, searchBtn),
+    status,
+    results
+  );
+}
+
 export function mount(root, ctx) {
   root.append(
+    usersPanel(ctx),
     jailPanel(ctx),
     givePanel(ctx),
     characterActionsPanel(ctx),

@@ -3113,3 +3113,31 @@ svg.ui-icon {
   grid-template-columns: repeat(3, 40px);
   gap: 4px;
 }
+
+/* Staff tab > Users: a player card per search result, one collapsible
+   editor per character. */
+.staff-user {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin-top: 12px;
+}
+
+.staff-user h3 {
+  margin: 0 0 4px;
+}
+
+.staff-character {
+  border-top: 1px solid var(--border);
+  padding: 8px 0;
+}
+
+.staff-character > summary {
+  cursor: pointer;
+  font-weight: 500;
+  padding: 4px 0;
+}
+
+.staff-character-editor {
+  padding-top: 8px;
+}

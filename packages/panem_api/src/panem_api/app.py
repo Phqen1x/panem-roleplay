@@ -39,7 +39,7 @@ import datetime as dt
 import json
 import os
 import random
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -413,6 +413,10 @@ def create_app(
     # displayed clock between polls at the sim's actual pace rather than
     # a hardcoded guess.
     tick_interval_seconds: int = 600,
+    # `{district_id: discord_role_id}` for districts whose role is pinned by
+    # id in `.env` (`DISTRICT_N_ROLE_ID`); used when staff move a character's
+    # home district and the matching Discord role should follow.
+    district_role_overrides: Mapping[int, int] | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -1003,6 +1007,7 @@ def create_app(
             staff_role_ids=staff_role_ids,
             staff_user_ids=staff_user_ids,
             log_channel_id=log_channel_id,
+            district_role_overrides=district_role_overrides,
             roleplay_role_id=roleplay_role_id,
         )
     )

@@ -41,6 +41,10 @@ ERROR_MESSAGES: dict[str, str] = {
     "mastery_needs_value": "Provide either a shift count or a level.",
     "invalid_shifts_completed": "Completed shifts must be zero or greater.",
     "invalid_district": "Not a valid district.",
+    "invalid_shift_phase": "Shift phase must be morning, afternoon, evening or night.",
+    "nothing_to_change": "Nothing to change.",
+    "unknown_field": "Those fields can't be edited here: {fields}.",
+    "query_too_short": "Type at least 2 characters to search.",
     "capitol_requires_authorization": (
         "Creating a Capitol character needs staff sign-off first -- ask a staff member to "
         "authorize you, then try again."

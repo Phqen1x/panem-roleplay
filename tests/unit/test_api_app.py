@@ -6751,3 +6751,314 @@ class TestDashboardTrade:
                 )
                 assert r_delete.status_code == 200
                 assert r_delete.json() == {"deleted": True}
+
+def _guild_member(discord_id: int, username: str, *, nick: str | None = None) -> dict:
+    return {
+        "user": {"id": str(discord_id), "username": username, "global_name": username.title()},
+        "nick": nick,
+        "roles": [],
+    }
+
+
+class TestStaffUsersAdmin:
+    """The Staff tab's "Users" panel: find a player by Discord username and
+    edit their characters. `discord_staff`'s REST helpers are patched at the
+    module (rather than `httpx.AsyncClient.get`) because the test's own
+    client issues GETs through that same class."""
+
+    SEARCH = "/activity/dashboard/staff/users/search"
+
+    async def _get(self, app, **params):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            return await client.get(self.SEARCH, params=params)
+
+    async def _patch(self, app, character_id, **body):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            return await client.patch(
+                f"/activity/dashboard/staff/characters/{character_id}",
+                json={"discord_id": 42, **body},
+            )
+
+    # ------------------------------------------------------------- search
+
+    async def test_search_requires_staff(self, staff_app):
+        with patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=False)):
+            response = await self._get(staff_app, discord_id=1, q="wren")
+        assert response.status_code == 403
+
+    async def test_search_rejects_a_one_character_query(self, staff_app):
+        with patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)):
+            response = await self._get(staff_app, discord_id=42, q=" w ")
+        assert response.status_code == 400
+        assert response.json()["detail"] == error_message("query_too_short")
+
+    async def test_search_by_username_returns_the_players_characters(
+        self, staff_app, db_session_factory
+    ):
+        await seed_character(
+            db_session_factory, discord_id=555, character_overrides={"name": "Wren"}
+        )
+        await seed_character(
+            db_session_factory,
+            discord_id=555,
+            character_overrides={"name": "Kat", "district_id": 0},
+        )
+        await seed_character(
+            db_session_factory,
+            discord_id=555,
+            character_overrides={"name": "Nope", "status": CharacterStatus.REJECTED.value},
+        )
+        with (
+            patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)),
+            patch.object(
+                discord_staff,
+                "search_members",
+                AsyncMock(
+                    return_value=[
+                        _guild_member(555, "wren_fan", nick="Wrennie"),
+                        _guild_member(556, "wren_nobody"),  # in Discord, never used the bot
+                    ]
+                ),
+            ) as search,
+        ):
+            response = await self._get(staff_app, discord_id=42, q="wren")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["discord_lookup"] is True
+        search.assert_awaited_once()
+        assert len(body["results"]) == 1
+        user = body["results"][0]
+        assert user["discord_id"] == "555"  # a string: snowflakes overflow JS numbers
+        assert user["username"] == "wren_fan"
+        assert user["display_name"] == "Wrennie"
+        assert user["banned"] is False
+        assert [c["name"] for c in user["characters"]] == ["Wren", "Kat"]
+        assert user["characters"][1]["district_id"] == 0
+
+    async def test_search_by_pasted_discord_id(self, staff_app, db_session_factory):
+        await seed_character(db_session_factory, discord_id=123456789012345678)
+        member = _guild_member(123456789012345678, "snowflake")
+        with (
+            patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)),
+            patch.object(discord_staff, "fetch_member", AsyncMock(return_value=member)),
+        ):
+            response = await self._get(staff_app, discord_id=42, q="123456789012345678")
+        body = response.json()
+        assert body["results"][0]["discord_id"] == "123456789012345678"
+        assert body["results"][0]["username"] == "snowflake"
+
+    async def test_search_falls_back_to_character_names_when_discord_is_unreachable(
+        self, staff_app, db_session_factory
+    ):
+        await seed_character(
+            db_session_factory, discord_id=700, character_overrides={"name": "Primrose"}
+        )
+        with (
+            patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)),
+            patch.object(discord_staff, "search_members", AsyncMock(return_value=None)),
+        ):
+            response = await self._get(staff_app, discord_id=42, q="prim")
+        body = response.json()
+        assert body["discord_lookup"] is False
+        assert [u["discord_id"] for u in body["results"]] == ["700"]
+        assert body["results"][0]["username"] is None
+
+    async def test_character_name_match_also_resolves_the_owners_username(
+        self, staff_app, db_session_factory
+    ):
+        await seed_character(
+            db_session_factory, discord_id=700, character_overrides={"name": "Primrose"}
+        )
+        with (
+            patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)),
+            patch.object(discord_staff, "search_members", AsyncMock(return_value=[])),
+            patch.object(
+                discord_staff,
+                "fetch_member",
+                AsyncMock(return_value=_guild_member(700, "prim_player")),
+            ),
+        ):
+            response = await self._get(staff_app, discord_id=42, q="primrose")
+        assert response.json()["results"][0]["username"] == "prim_player"
+
+    # --------------------------------------------------------------- edit
+
+    async def test_edit_requires_staff(self, staff_app, db_session_factory):
+        char_id = await seed_character(db_session_factory)
+        with patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=False)):
+            response = await self._patch(staff_app, char_id, age=30)
+        assert response.status_code == 403
+
+    async def test_edit_unknown_character_is_404(self, staff_app):
+        with patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)):
+            response = await self._patch(staff_app, 99999, age=30)
+        assert response.status_code == 404
+        assert response.json()["detail"] == error_message("character_not_found")
+
+    async def test_edit_changes_fields_and_writes_an_audit_row(self, staff_app, db_session_factory):
+        char_id = await seed_character(db_session_factory, discord_id=555)
+        with patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)):
+            response = await self._patch(
+                staff_app,
+                char_id,
+                name="Wren Ash",
+                age=31,
+                backstory="New history.",
+                job_title="Baker",
+                shift_phase="evening",
+            )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["changed"] == ["age", "backstory", "job_title", "name", "shift_phase"]
+        assert body["character"]["name"] == "Wren Ash"
+        assert body["roles"] is None
+        async with db_session_factory() as session:
+            character = await session.get(Character, char_id)
+            assert (character.name, character.age, character.job_title) == ("Wren Ash", 31, "Baker")
+            action = (
+                await session.execute(
+                    select(StaffAction).where(StaffAction.action == "edit_character")
+                )
+            ).scalar_one()
+            assert action.target == str(char_id)
+            assert action.staff_discord_id == 42
+            assert action.payload["owner_discord_id"] == 555
+            assert action.payload["changes"]["age"] == [20, 31]
+
+    async def test_edit_posts_a_staff_log_entry(self, staff_app, db_session_factory):
+        char_id = await seed_character(db_session_factory, discord_id=555)
+        log = AsyncMock()
+        with (
+            patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)),
+            patch.object(discord_staff, "post_staff_log", log),
+        ):
+            response = await self._patch(staff_app, char_id, age=40)
+            noop = await self._patch(staff_app, char_id, age=40)
+        assert response.status_code == 200 and noop.status_code == 200
+        log.assert_awaited_once()  # the no-op second save logs nothing
+        kwargs = log.await_args.kwargs
+        assert kwargs["action"] == "edit_character"
+        assert kwargs["staff_discord_id"] == 42
+        assert kwargs["target"] == str(char_id)
+        assert kwargs["payload"] == {"age": "20 -> 40"}
+
+    async def test_edit_omitted_fields_untouched_and_null_clears(
+        self, staff_app, db_session_factory
+    ):
+        char_id = await seed_character(
+            db_session_factory,
+            character_overrides={
+                "gender": "female",
+                "job_title": "Miner",
+                "shift_phase": "morning",
+            },
+        )
+        with patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)):
+            response = await self._patch(staff_app, char_id, gender=None, job_title=None)
+        assert response.status_code == 200
+        async with db_session_factory() as session:
+            character = await session.get(Character, char_id)
+            assert character.gender is None
+            assert character.job_title is None
+            assert character.shift_phase is None  # cleared along with the job
+            assert character.name == "Wren"  # never mentioned, never touched
+
+    async def test_noop_edit_reports_nothing_and_logs_nothing(self, staff_app, db_session_factory):
+        char_id = await seed_character(db_session_factory)
+        with patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)):
+            response = await self._patch(staff_app, char_id, name="Wren", age=20)
+        assert response.status_code == 200
+        assert response.json()["changed"] == []
+        async with db_session_factory() as session:
+            rows = (
+                await session.execute(
+                    select(StaffAction).where(StaffAction.action == "edit_character")
+                )
+            ).all()
+            assert rows == []
+
+    async def test_edit_validation_errors_come_back_as_400s(self, staff_app, db_session_factory):
+        await seed_character(db_session_factory, discord_id=1, character_overrides={"name": "Kat"})
+        char_id = await seed_character(db_session_factory, discord_id=2)
+        with patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)):
+            taken = await self._patch(staff_app, char_id, name="kat")
+            bad_district = await self._patch(staff_app, char_id, district_id=77)
+            empty = await self._patch(staff_app, char_id)
+        assert (taken.status_code, taken.json()["detail"]) == (400, error_message("name_taken"))
+        assert (bad_district.status_code, bad_district.json()["detail"]) == (
+            400,
+            error_message("invalid_district"),
+        )
+        assert (empty.status_code, empty.json()["detail"]) == (400, error_message("nothing_to_change"))
+
+    # ----------------------------------------------------- district change
+
+    async def test_district_change_moves_an_at_home_character(self, staff_app, db_session_factory):
+        char_id = await seed_character(db_session_factory, discord_id=555)
+        with patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)):
+            response = await self._patch(staff_app, char_id, district_id=0, sync_roles=False)
+        assert response.status_code == 200
+        assert response.json()["character"]["district_id"] == 0
+        assert response.json()["roles"] is None
+        async with db_session_factory() as session:
+            character = await session.get(Character, char_id)
+            assert (character.district_id, character.current_district_id) == (0, 0)
+            assert character.location_id is None
+
+    async def test_district_change_swaps_the_discord_district_roles(
+        self, staff_app, db_session_factory
+    ):
+        char_id = await seed_character(db_session_factory, discord_id=555)
+        roles = [{"id": "10", "name": "The Capitol"}, {"id": "11", "name": "District 1"}]
+        member = {"user": {"id": "555", "username": "u"}, "roles": ["11", "999"]}
+        set_role = AsyncMock(return_value=True)
+        with (
+            patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)),
+            patch.object(discord_staff, "fetch_member", AsyncMock(return_value=member)),
+            patch.object(discord_staff, "fetch_guild_roles", AsyncMock(return_value=roles)),
+            patch.object(discord_staff, "set_member_role", set_role),
+        ):
+            response = await self._patch(staff_app, char_id, district_id=0)
+        assert response.status_code == 200
+        assert response.json()["roles"] == {"removed": True, "added": True, "note": None}
+        calls = [(c.args[:2], c.kwargs["add"]) for c in set_role.await_args_list]
+        assert calls == [((555, 10), True), ((555, 11), False)]
+
+    async def test_old_role_is_kept_when_another_character_still_lives_there(
+        self, staff_app, db_session_factory
+    ):
+        char_id = await seed_character(db_session_factory, discord_id=555)
+        await seed_character(
+            db_session_factory, discord_id=555, character_overrides={"name": "Second"}
+        )
+        roles = [{"id": "10", "name": "The Capitol"}, {"id": "11", "name": "District 1"}]
+        member = {"user": {"id": "555", "username": "u"}, "roles": ["11"]}
+        set_role = AsyncMock(return_value=True)
+        with (
+            patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)),
+            patch.object(discord_staff, "fetch_member", AsyncMock(return_value=member)),
+            patch.object(discord_staff, "fetch_guild_roles", AsyncMock(return_value=roles)),
+            patch.object(discord_staff, "set_member_role", set_role),
+        ):
+            response = await self._patch(staff_app, char_id, district_id=0)
+        roles_result = response.json()["roles"]
+        assert roles_result["added"] is True
+        assert roles_result["removed"] is None
+        assert "another character" in roles_result["note"]
+        assert [c.kwargs["add"] for c in set_role.await_args_list] == [True]
+
+    async def test_role_sync_failure_is_reported_but_the_edit_still_lands(
+        self, staff_app, db_session_factory
+    ):
+        char_id = await seed_character(db_session_factory, discord_id=555)
+        with (
+            patch.object(discord_staff, "fetch_is_staff", AsyncMock(return_value=True)),
+            patch.object(discord_staff, "fetch_member", AsyncMock(return_value=None)),
+        ):
+            response = await self._patch(staff_app, char_id, district_id=0)
+        assert response.status_code == 200
+        assert "roles were not changed" in response.json()["roles"]["note"]
+        async with db_session_factory() as session:
+            assert (await session.get(Character, char_id)).district_id == 0
