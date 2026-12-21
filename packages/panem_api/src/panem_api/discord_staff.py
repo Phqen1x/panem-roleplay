@@ -8,6 +8,7 @@ webhook-edit calls already in `app.py`."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Collection
 from typing import Any
 
@@ -36,20 +37,48 @@ def _auth(bot_token: str) -> dict[str, str]:
     return {"Authorization": f"Bot {bot_token}"}
 
 
+# A dashboard launch fires a burst of requests, each doing its own member
+# lookup (the staff/donor role checks), so Discord's per-route rate limit can
+# answer some of them 429. Without a retry that read as "holds no roles" and
+# a real staff member got a spurious 403 on part of the page.
+_MEMBER_LOOKUP_ATTEMPTS = 3
+_MEMBER_LOOKUP_MAX_WAIT_S = 2.0
+
+
+def _retry_after_s(response: httpx.Response) -> float:
+    try:
+        wait = float(response.json().get("retry_after", 0))
+    except (ValueError, TypeError, AttributeError):
+        wait = 0.0
+    if wait <= 0:
+        try:
+            wait = float(response.headers.get("Retry-After", 0))
+        except ValueError:
+            wait = 0.0
+    return min(max(wait, 0.25), _MEMBER_LOOKUP_MAX_WAIT_S)
+
+
 async def fetch_member(discord_id: int, *, bot_token: str, guild_id: int) -> dict[str, Any] | None:
     """Discord's guild-member object (`user`, `nick`, `roles`, ...) for one
     member, or `None` when it can't be had -- unconfigured, a network error,
-    or a non-200 (most commonly a 404 for someone who isn't in the guild)."""
+    or a non-200 (most commonly a 404 for someone who isn't in the guild).
+    A 429 is retried (briefly, a few times) before giving up."""
     if not bot_token or not guild_id:
         return None
     url = f"{DISCORD_API_BASE}/guilds/{guild_id}/members/{discord_id}"
     async with httpx.AsyncClient() as http_client:
-        try:
-            response = await http_client.get(url, headers=_auth(bot_token))
-        except httpx.HTTPError as exc:
-            logger.warning("member_lookup_failed", discord_id=discord_id, error=str(exc))
-            return None
+        for attempt in range(_MEMBER_LOOKUP_ATTEMPTS):
+            try:
+                response = await http_client.get(url, headers=_auth(bot_token))
+            except httpx.HTTPError as exc:
+                logger.warning("member_lookup_failed", discord_id=discord_id, error=str(exc))
+                return None
+            if response.status_code != 429 or attempt == _MEMBER_LOOKUP_ATTEMPTS - 1:
+                break
+            await asyncio.sleep(_retry_after_s(response))
     if response.status_code != 200:
+        if response.status_code == 429:
+            logger.warning("member_lookup_rate_limited", discord_id=discord_id)
         return None
     member = response.json()
     return member if isinstance(member, dict) else None
