@@ -47,8 +47,8 @@ from panem_shared import affliction_types as affliction_types_svc
 from panem_shared import ambient as ambient_svc
 from panem_shared import avatars as avatars_svc
 from panem_shared import blackmarket as blackmarket_svc
-from panem_shared import character_admin as character_admin_svc
 from panem_shared import bulletin as bulletin_svc
+from panem_shared import character_admin as character_admin_svc
 from panem_shared import characters as characters_svc
 from panem_shared import constants, hobby_levels, job_levels, simtime
 from panem_shared import crime_log as crime_log_svc
